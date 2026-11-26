@@ -30,8 +30,9 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
   "Start voting now" / "Show results now" button instead. When the next round
   is waiting on a scheduled break, hosts can start it right away.
 - **Skipping a round**: players who are busy can sit a round out (even before
-  it opens). They don't get submission reminders and nobody waits on them, and
-  they can rejoin any time before submissions close.
+  it opens). They don't submit or vote that round, get no reminders, and nobody
+  waits on them. They can still listen and comment, and can rejoin any time
+  before submissions close.
 - **Public leagues** show up in a searchable Discover page, and players can ask
   to join. Hosts invite people by searching for their username or name.
 - **A single player** plays Spotify, YouTube and Apple Music songs in order.

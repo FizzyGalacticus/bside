@@ -63,7 +63,7 @@ function skipControls(v) {
   const r = v.round;
   if (v.skipping) {
     return h('div.callout.row.between',
-      h('span', 'You\'re sitting this round out. You can still listen and vote once the playlist is ready.'),
+      h('span', 'You\'re sitting this round out, so you won\'t vote in it. You can still listen and comment once the playlist is ready.'),
       h('button.btn.sm', {
         type: 'button',
         onclick: async () => {
@@ -76,7 +76,7 @@ function skipControls(v) {
     h('button.btn.ghost.sm', {
       type: 'button',
       onclick: async () => {
-        if (!(await confirmDialog('Skip this round?', 'You won\'t get reminders to submit, and nobody waits on you. You can rejoin any time before submissions close.', 'Skip this round'))) return;
+        if (!(await confirmDialog('Skip this round?', 'You won\'t submit a song or vote this round, you won\'t get reminders, and nobody waits on you. You can still listen and comment, and you can rejoin any time before submissions close.', 'Skip this round'))) return;
         try { await api.post(`/rounds/${r.id}/skip`); toast('Skipped. See you next round!'); go(`#/r/${r.id}`); } catch (e) { toast(e.message, 'error'); }
       },
     }, 'Busy? Skip this round'));
@@ -210,7 +210,7 @@ function playlistView(v, player) {
   const r = v.round;
   const voting = r.status === 'voting';
   const finished = r.status === 'finished';
-  const canVote = voting && !!v.myRole;
+  const canVote = voting && !!v.myRole && !v.skipping;
 
   // Personal play order (drag to reorder), remembered per round.
   const orderKey = `bs:order:${r.id}`;
@@ -348,6 +348,7 @@ function playlistView(v, player) {
 
   return h('div.grid-2',
     h('div', placements, ballotBar,
+      voting && v.skipping ? h('p.callout', { style: { marginBottom: '14px' } }, 'You sat this round out, so you can listen and comment but not vote.') : null,
       h('div.row.between', { style: { marginBottom: '10px' } },
         h('h2', { style: { margin: 0 } }, finished ? 'The playlist, ranked' : 'The playlist'),
         h('button.btn.sm', { type: 'button', onclick: () => player.play(0) }, icon('play'), 'Play all')),

@@ -400,6 +400,10 @@ func TestSkipAndHostPrompts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Player 2 sat this round out, so they can't vote in it.
+	if err := svc.Vote(ctx, actors[2], r1.ID, []BallotEntry{{SubmissionID: other(actors[2]), Points: 5}}); err == nil {
+		t.Fatal("a player who skipped the round must not be able to vote")
+	}
 	view = must(svc.GetRound(ctx, host, r1.ID))
 	if view.Round.Status != RoundVoting || view.Prompt == nil || view.Prompt.Kind != "showResults" {
 		t.Fatalf("expected voting with a showResults prompt, got %s %+v", view.Round.Status, view.Prompt)

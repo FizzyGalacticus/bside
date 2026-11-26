@@ -161,6 +161,13 @@ func (s *Service) Vote(ctx context.Context, actor Actor, roundID int64, ballot [
 	if r.Status != RoundVoting {
 		return apperr.Conflict("this round isn't open for voting")
 	}
+	skipping, err := isSkipping(ctx, s.db, roundID, actor.ID)
+	if err != nil {
+		return err
+	}
+	if skipping {
+		return apperr.Forbidden("you sat this round out, so you can't vote in it")
+	}
 	subs, err := listSubmissions(ctx, s.db, roundID)
 	if err != nil {
 		return err
