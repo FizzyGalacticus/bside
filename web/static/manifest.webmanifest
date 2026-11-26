@@ -1,0 +1,10 @@
+{
+  "name": "B-Side",
+  "short_name": "B-Side",
+  "description": "Music leagues with your friends",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#17121f",
+  "theme_color": "#17121f",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

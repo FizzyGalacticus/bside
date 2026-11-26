@@ -1,0 +1,206 @@
+# B-Side
+
+Self-hosted music leagues for you and your friends. Each round has a theme.
+Players submit songs from Spotify, Apple Music or YouTube, everyone listens to
+the anonymous playlist in one place and hands out points, and the results come
+out when voting closes.
+
+B-Side is a single statically linked Go binary with the whole UI embedded.
+It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
+
+## Features
+
+- **Accounts**: anyone can sign up, or you can turn sign-ups off. The first
+  account created becomes the **superuser**, who can manage every user, league,
+  round, song and comment.
+- **Leagues**: title and theme, songs per player, a points budget per voter and
+  a cap per song, submission and voting windows, an optional break between
+  rounds, and either a fixed number of rounds or an **indefinite** league.
+- **Rounds** can be edited, added, deleted and **reordered with drag and drop**
+  (the list auto-scrolls while you drag). Changing the order reschedules the
+  dates of later rounds.
+- **Pushing deadlines**: hosts can push either deadline back or move it up by
+  any number of minutes, hours or days. Later rounds shift to match. Hosts can
+  also close a phase early.
+- **Public leagues** show up in a searchable Discover page, and players can ask
+  to join. Hosts invite people by searching for their username or name.
+- **A single player** plays Spotify, YouTube and Apple Music songs in order.
+  Spotify and YouTube automatically move on to the next song. Listeners can
+  drag songs to change their own play order.
+- **Anonymous voting**: nobody sees who submitted a song until the results are
+  in (hosts can turn this off). Players can't vote for their own songs.
+  Optionally, players who submit but don't vote score zero for the round.
+- **Comments** on any song while voting is open or after the results. Each
+  comment can show right away (anonymously while the round is anonymous) or
+  only once the results are in.
+- **Notifications** appear in the app and as Web Push notifications on phones
+  and desktops. They go out when rounds open, before deadlines, when deadlines
+  move, when results are in, and for invites and join requests. Hosts and the
+  superuser can also send their own messages.
+- **Stats** for each player: leagues, rounds, points, votes received, 1st/2nd/3rd
+  place finishes in rounds and in leagues, best song, biggest fans, and a
+  breakdown by league and round.
+
+## Install
+
+- **Docker:** `docker pull ghcr.io/fizzygalacticus/bside:latest` (linux/amd64 and linux/arm64).
+- **Binaries:** download the archive for your OS from
+  [Releases](https://github.com/FizzyGalacticus/bside/releases) and run
+  `bside serve`. Builds are available for Linux (amd64, arm64, armv7), macOS
+  (Intel and Apple Silicon) and Windows (amd64, arm64). The macOS binaries
+  aren't signed, so clear the quarantine flag once with
+  `xattr -d com.apple.quarantine ./bside`.
+- **From source:** `go install github.com/FizzyGalacticus/bside/cmd/bside@latest`
+
+## Quick start
+
+```sh
+task run            # builds bin/bside and serves http://localhost:8080 with ./bside.db
+```
+
+Open http://localhost:8080 and create an account. The first account becomes the superuser.
+
+Other tasks (`task --list`):
+
+| Task | What it does |
+| --- | --- |
+| `task build` | Build the static binary into `bin/` |
+| `task dev` | Run from source with debug logging |
+| `task test` | Unit and integration tests (SQLite) |
+| `task test:postgres` / `task test:mysql` | Integration tests against a throwaway PostgreSQL or MariaDB container |
+| `task lint` | gofmt, go vet and a JS syntax check |
+| `task docker:build` / `task docker:run` | Build and run the scratch image |
+| `task tidy` | Tidy `go.mod` and `go.sum` |
+
+## Configuration
+
+Every setting is a flag on `bside serve` or a `BSIDE_*` environment variable.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `BSIDE_ADDR` | `:8080` | Listen address |
+| `BSIDE_DB_DRIVER` | `sqlite` | `sqlite`, `postgres` or `mysql` (also used for MariaDB) |
+| `BSIDE_DB_DSN` | `bside.db` | SQLite file path, `postgres://user:pass@host/db?sslmode=disable`, or `user:pass@tcp(host:3306)/db` |
+| `BSIDE_BASE_URL` | | Public URL, e.g. `https://bside.example.com`. When it's `https://`, cookies are marked Secure. |
+| `BSIDE_PUSH_SUBJECT` | base URL | Contact (`mailto:` or `https:`) sent to push services |
+| `BSIDE_ADMIN_USERNAME` / `BSIDE_ADMIN_PASSWORD` | | Optional: at startup, create this superuser (or reset its password) |
+| `BSIDE_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+
+The schema is created and migrated automatically on startup.
+
+## Docker
+
+The image is built `FROM scratch`. It contains only the binary, CA certificates
+(used to fetch song metadata) and an empty `/data` directory, and it runs as a
+non-root user. It's about 17 MB.
+
+```sh
+docker run -d -p 8080:8080 -v bside-data:/data \
+  -e BSIDE_BASE_URL=https://bside.example.com ghcr.io/fizzygalacticus/bside:latest
+```
+
+With PostgreSQL:
+
+```yaml
+services:
+  bside:
+    image: ghcr.io/fizzygalacticus/bside:latest
+    ports: ["8080:8080"]
+    environment:
+      BSIDE_DB_DRIVER: postgres
+      BSIDE_DB_DSN: postgres://bside:secret@db/bside?sslmode=disable
+      BSIDE_BASE_URL: https://bside.example.com
+    depends_on: [db]
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: bside
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: bside
+    volumes: [pg:/var/lib/postgresql/data]
+volumes:
+  pg:
+```
+
+The image has no shell, but the binary includes some admin commands:
+
+```sh
+docker exec bside /bside healthcheck                 # used by HEALTHCHECK
+docker exec -e BSIDE_PASSWORD=newpass123 bside /bside user set-password alice
+docker exec bside /bside user promote alice          # make a superuser
+```
+
+### Behind a reverse proxy
+
+Web Push only works over HTTPS. That's no problem behind a TLS-terminating
+proxy (Caddy, Traefik, nginx, ...). Set `BSIDE_BASE_URL` to the public
+`https://` URL and forward `X-Forwarded-For` / `X-Forwarded-Proto` as usual. The
+login and sign-up rate limits use the first `X-Forwarded-For` address, so don't
+expose the container port directly to the internet.
+
+On iPhone and iPad, notifications only work once the site has been added to
+the Home Screen (Share, then Add to Home Screen) and opened from there. Apple
+requires this.
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs gofmt, go vet, a JS syntax check and the full
+test suite against SQLite, PostgreSQL and MariaDB on every pull request and
+every push to `master`. When a push to `master` passes, it also:
+
+- publishes `ghcr.io/fizzygalacticus/bside` with the tags `latest`, the
+  version (e.g. `0.1.42`) and `sha-<commit>`, for linux/amd64 and linux/arm64;
+- creates a GitHub release `v0.1.42` with archives for every platform and a
+  `checksums.txt`.
+
+The version is the contents of `VERSION` (major.minor) plus the workflow run
+number as the patch. Edit `VERSION` to bump the major or minor version.
+
+## How playback works (and its limits)
+
+| Service | Embed | Moves to the next song automatically? |
+| --- | --- | --- |
+| Spotify | Spotify iFrame API | Yes, using its playback updates |
+| YouTube | YouTube IFrame API | Yes, when the video ends |
+| Apple Music | `embed.music.apple.com` iframe | **No.** Apple's embed doesn't report playback events (that needs MusicKit JS and a paid developer token). The dock offers a "go to the next song when this one would end" timer based on the track length instead. |
+
+Listeners only hear full tracks if they're signed in to that service in the same
+browser. Otherwise Spotify and Apple Music play 30-second previews. Browsers
+also block autoplay until the page has been clicked once, so the first song
+always needs a click.
+
+### Adding a service
+
+1. Implement `music.Provider` (`Name`, `Parse`, `Enrich`) in `internal/music`
+   and register it in `NewRegistry`.
+2. Optionally add a player adapter to `ADAPTERS` in `web/static/js/player.js`.
+   Without one, the song plays in a plain iframe of its `embedUrl` and
+   listeners press Next themselves.
+
+## Project layout
+
+```
+cmd/bside        entry point and CLI subcommands
+internal/store      DB connection, dialect handling, migrations
+internal/accounts   users, passwords (bcrypt), sessions
+internal/leagues    leagues, rounds, scheduling, voting, scoring, stats
+internal/music      Spotify / YouTube / Apple Music link parsing and metadata
+internal/notify     in-app notifications and push fan-out
+internal/webpush    VAPID + RFC 8291 payload encryption (stdlib only)
+internal/httpapi    JSON API, auth, CSRF and static file serving
+web/static          the UI: plain HTML, CSS and ES modules, no build step
+```
+
+The only vendored front-end library is [SortableJS](https://github.com/SortableJS/Sortable)
+(MIT), used for drag and drop. The display font is Bricolage Grotesque (OFL).
+
+## Notes
+
+- Scores only count once a round has finished. Ties share a place (1, 1, 3).
+  League standings are the sum of round scores. League placements count toward
+  stats once the league finishes.
+- Round deadlines are checked every 30 seconds, and immediately after any
+  submission or vote. Run a single instance; the scheduler isn't meant to run
+  in several replicas at once.
+- There's no email, so there's no self-service password reset. The superuser
+  can reset passwords from the Admin page or with `bside user set-password`.

@@ -1,0 +1,92 @@
+version: '3'
+
+vars:
+  BINARY: bin/bside
+  IMAGE: bside
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+  LDFLAGS: -s -w -X main.version={{.VERSION}}
+  PG_DSN: postgres://postgres:bside@127.0.0.1:55432/bside?sslmode=disable
+  MYSQL_DSN: root:bside@tcp(127.0.0.1:53306)/bside
+
+env:
+  CGO_ENABLED: '0'
+
+tasks:
+  default:
+    cmds: [task --list]
+
+  build:
+    desc: Build the static binary into bin/
+    sources: ['**/*.go', 'web/static/**/*', go.mod, go.sum]
+    generates: ['{{.BINARY}}']
+    cmds:
+      - go build -trimpath -ldflags "{{.LDFLAGS}}" -o {{.BINARY}} ./cmd/bside
+
+  run:
+    desc: Build and run locally with SQLite (bside.db)
+    deps: [build]
+    cmds:
+      - ./{{.BINARY}} serve {{.CLI_ARGS}}
+
+  dev:
+    desc: Run from source with debug logging (UI files are re-embedded on each restart)
+    cmds:
+      - go run ./cmd/bside serve --log-level debug --base-url http://localhost:8080 {{.CLI_ARGS}}
+
+  test:
+    desc: Run unit and integration tests against SQLite
+    cmds:
+      - go test ./...
+
+  test:postgres:
+    desc: Run the database integration tests against a throwaway PostgreSQL container
+    cmds:
+      - docker rm -f bside-test-pg >/dev/null 2>&1 || true
+      - docker run -d --name bside-test-pg -e POSTGRES_PASSWORD=bside -e POSTGRES_DB=bside -p 55432:5432 postgres:17-alpine
+      - defer: docker rm -f bside-test-pg
+      - sleep 4
+      - BSIDE_TEST_DB_DRIVER=postgres BSIDE_TEST_DB_DSN='{{.PG_DSN}}' go test -count=1 ./internal/leagues/...
+
+  test:mysql:
+    desc: Run the database integration tests against a throwaway MariaDB container
+    cmds:
+      - docker rm -f bside-test-mysql >/dev/null 2>&1 || true
+      - docker run -d --name bside-test-mysql -e MARIADB_ROOT_PASSWORD=bside -e MARIADB_DATABASE=bside -p 53306:3306 mariadb:11
+      - defer: docker rm -f bside-test-mysql
+      - for i in $(seq 1 30); do docker exec bside-test-mysql mariadb -uroot -pbside -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done
+      - BSIDE_TEST_DB_DRIVER=mysql BSIDE_TEST_DB_DSN='{{.MYSQL_DSN}}' go test -count=1 ./internal/leagues/...
+
+  test:all:
+    desc: Run tests against SQLite, PostgreSQL and MariaDB
+    cmds:
+      - task: test
+      - task: test:postgres
+      - task: test:mysql
+
+  lint:
+    desc: gofmt check, go vet and a JS syntax check
+    cmds:
+      - test -z "$(gofmt -l cmd internal web)" || (gofmt -l cmd internal web; exit 1)
+      - go vet ./...
+      - "for f in $(find web/static -name '*.js' -not -path '*/vendor/*'); do node --check $f; done"
+
+  tidy:
+    desc: Tidy go.mod and go.sum
+    cmds:
+      - go mod tidy
+
+  docker:build:
+    desc: Build the scratch-based Docker image
+    cmds:
+      - docker build --build-arg VERSION={{.VERSION}} -t {{.IMAGE}}:{{.VERSION}} -t {{.IMAGE}}:latest .
+
+  docker:run:
+    desc: Run the Docker image on port 8080 with a named volume
+    cmds:
+      - docker run --rm -it -p 8080:8080 -v bside-data:/data {{.CLI_ARGS}} {{.IMAGE}}:latest
+
+  clean:
+    desc: Remove build output
+    cmds:
+      - rm -rf bin

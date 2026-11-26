@@ -1,0 +1,143 @@
+import { api } from '../api.js';
+import { state, go, refreshMe, push } from '../state.js';
+import { h, mount, toast, field, avatar, fmtDay, plural, ordinal, providerTag, userChip, empty } from '../ui.js';
+
+function podium(p, label) {
+  return h('div.panel',
+    h('h3', label),
+    h('div.podium',
+      [['1', p.first], ['2', p.second], ['3', p.third]].map(([rank, n]) => h('div',
+        h('span.rank-badge', { class: `rank-${rank}`, title: `${ordinal(Number(rank))} place` }, rank),
+        h('b', String(n)),
+        h('small.muted', `${ordinal(Number(rank))} place`)))),
+  );
+}
+
+export async function profilePage(username) {
+  const s = await api.get(`/users/${encodeURIComponent(username)}`);
+  const me = state.me.id === s.user.id;
+  const best = s.bestSong;
+
+  return h('div',
+    h('div.page-head',
+      h('div.row', { style: { gap: '18px' } },
+        h('div', { style: { transform: 'scale(1.8)', transformOrigin: 'left center', marginRight: '28px' } }, avatar(s.user)),
+        h('div', h('h1', { style: { marginBottom: '2px' } }, s.user.displayName),
+          h('p', `@${s.user.username}, playing since ${fmtDay(s.memberSince)}`))),
+      me ? h('a.btn', { href: '#/settings' }, 'Edit profile') : null,
+    ),
+    h('div.stat-row',
+      [[s.leagues, 'leagues'], [s.rounds, 'rounds played'], [s.submissions, 'songs scored'], [s.totalPoints, 'points earned'],
+        [s.votesReceived, 'votes received'], [s.avgPoints.toFixed(1), 'points per song']]
+        .map(([n, label]) => h('div.stat', h('b', String(n)), h('span', label)))),
+    h('div.grid-2', { style: { marginTop: '24px' } },
+      h('div.stack',
+        h('div.form-grid', { style: { gap: '16px' } }, podium(s.roundPodiums, 'Round finishes'), podium(s.leaguePodiums, 'League finishes')),
+        h('h2', { style: { marginTop: '28px' } }, 'By league'),
+        s.perLeague.length ? s.perLeague.map(leagueFold) : empty('No leagues yet', me ? 'Join or start a league to start building your record.' : null),
+        s.hiddenLeagues ? h('p.muted', 'Some private leagues are counted in the totals but not listed here.') : null,
+      ),
+      h('div.stack',
+        best ? h('div.panel',
+          h('h3', 'Best-scoring song'),
+          h('div.preview', { style: { marginBottom: 0 } },
+            best.artworkUrl ? h('img', { src: best.artworkUrl, alt: '' }) : h('div.disc'),
+            h('div', h('div.entry-title', best.title), h('div.entry-artist', best.artist),
+              h('div.entry-meta', `${best.points} points in "${best.roundTitle}"`)))) : null,
+        h('div.panel',
+          h('h3', 'Biggest fans'),
+          s.topFans.length ? h('ul.list', s.topFans.map((f) => h('li', h('div.grow', userChip(f.user)), h('strong', `${f.points} pts`))))
+            : h('p.muted', 'Nobody has voted for these songs yet.')),
+      ),
+    ),
+  );
+}
+
+function leagueFold(l) {
+  return h('details.fold',
+    h('summary',
+      h('div', { style: { flex: 1 } }, h('strong', l.league.name), h('div.muted', `${plural(l.roundsPlayed, 'round')} played, ${l.points} points`)),
+      l.rank ? h('span.rank-badge', { class: `rank-${l.rank}`, title: `${ordinal(l.rank)} of ${l.of}` }, String(l.rank)) : null,
+    ),
+    h('div.fold-body',
+      h('p', h('a', { href: `#/l/${l.league.id}` }, 'Open league'), h('span.muted', ` (${l.status === 'finished' ? 'final' : 'current'} place: ${l.rank ? ordinal(l.rank) : 'none'} of ${l.of})`)),
+      l.rounds.length ? h('ul.list', l.rounds.map((r) => h('li',
+        h('span.rank-badge', { class: `rank-${r.rank}` }, String(r.rank)),
+        h('div.grow',
+          h('a', { href: `#/r/${r.roundId}` }, r.title),
+          r.songs.map((s) => h('div.muted', { style: { fontSize: '.9rem' } }, `${s.title} by ${s.artist || 'unknown'} `, providerTag(s.provider),
+            s.penalized ? h('small.faint', ' (zeroed: didn\'t vote)') : null))),
+        h('strong', `${r.points} pts`)))) : h('p.muted', 'No finished rounds yet.'),
+    ),
+  );
+}
+
+export async function settingsPage() {
+  const me = state.me;
+  const display = h('input', { type: 'text', value: me.displayName, maxlength: 64, required: true });
+  const current = h('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const next = h('input', { type: 'password', autocomplete: 'new-password', minlength: 8, required: true });
+
+  const pushBox = h('div');
+  async function renderPush() {
+    const status = await push.status();
+    const messages = {
+      unsupported: 'This browser doesn\'t support notifications. On iPhone and iPad, add B-Side to your Home Screen first (Share, then Add to Home Screen), then open it from there.',
+      insecure: 'Notifications need a secure (https) connection. Ask your admin to put B-Side behind HTTPS.',
+      denied: 'Notifications are blocked for this site. Allow them in your browser\'s site settings, then come back here.',
+      off: 'Get a notification on this device when rounds open, deadlines get close, and results are in.',
+      enabled: 'This device will get notifications.',
+    };
+    const actions = [];
+    if (status === 'off') {
+      actions.push(h('button.btn.primary', {
+        type: 'button',
+        onclick: async () => {
+          try { await push.enable(); toast('Notifications turned on'); } catch (e) { toast(e.message, 'error'); }
+          renderPush();
+        },
+      }, 'Turn on notifications'));
+    }
+    if (status === 'enabled') {
+      actions.push(
+        h('button.btn', { type: 'button', onclick: async () => { await api.post('/push/test'); toast('Test sent. It should arrive in a few seconds.'); } }, 'Send a test'),
+        h('button.btn.ghost', { type: 'button', onclick: async () => { await push.disable(); toast('Notifications turned off for this device'); renderPush(); } }, 'Turn off'),
+      );
+    }
+    mount(pushBox, h('p.muted', messages[status]), h('div.row', actions));
+  }
+  renderPush();
+
+  return h('div',
+    h('div.page-head', h('div', h('h1', 'Settings'), h('p', `Signed in as @${me.username}`))),
+    h('div.grid-2',
+      h('div.stack',
+        h('form.panel', {
+          onsubmit: async (e) => {
+            e.preventDefault();
+            try { await api.patch('/me', { displayName: display.value }); await refreshMe(); toast('Profile saved'); } catch (err) { toast(err.message, 'error'); }
+          },
+        }, h('h2', 'Profile'), field('Display name', display), h('button.btn.primary', { type: 'submit' }, 'Save profile')),
+        h('form.panel', {
+          onsubmit: async (e) => {
+            e.preventDefault();
+            try {
+              await api.post('/me/password', { current: current.value, new: next.value });
+              current.value = next.value = '';
+              toast('Password changed');
+            } catch (err) { toast(err.message, 'error'); }
+          },
+        }, h('h2', 'Password'), field('Current password', current), field('New password', next, 'At least 8 characters.'),
+        h('button.btn', { type: 'submit' }, 'Change password')),
+      ),
+      h('div.stack',
+        h('div.panel', h('h2', 'Notifications'), pushBox),
+        h('div.panel', h('h2', 'Sign out'),
+          h('button.btn', {
+            type: 'button',
+            onclick: async () => { await push.disable().catch(() => {}); await api.post('/auth/logout'); await refreshMe(); go('#/login'); },
+          }, 'Sign out')),
+      ),
+    ),
+  );
+}
