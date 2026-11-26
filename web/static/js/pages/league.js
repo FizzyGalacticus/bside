@@ -8,6 +8,29 @@ import { leagueSettingsForm } from './newleague.js';
 
 const reload = (id, tab) => go(`#/l/${id}${tab && tab !== 'overview' ? '/' + tab : ''}`);
 
+/** For hosts: a banner offering to move on before the deadline. */
+export function hostPromptBanner(prompt, after) {
+  if (!prompt) return null;
+  const copy = {
+    startVoting: [`Everyone has submitted to "${prompt.roundTitle}".`, 'Start listening and voting now instead of waiting for the deadline?', 'Start voting now'],
+    showResults: [`All votes are in for "${prompt.roundTitle}".`, 'Show the results now instead of waiting for the deadline?', 'Show results now'],
+    startNext: [`"${prompt.roundTitle}" opens ${fmtRelative(prompt.opensAt)}.`, 'Ready to keep going? You can start it right away.', 'Start it now'],
+  }[prompt.kind];
+  if (!copy) return null;
+  const btn = h('button.btn.primary', {
+    type: 'button',
+    onclick: async () => {
+      btn.disabled = true;
+      try {
+        await api.post(`/rounds/${prompt.roundId}/advance`);
+        toast(prompt.kind === 'startVoting' ? 'Voting is open' : prompt.kind === 'showResults' ? 'Results are in' : 'The round is open');
+        after(prompt);
+      } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+    },
+  }, copy[2]);
+  return h('div.callout.prompt', h('div', h('strong', copy[0]), ' ', h('span.muted', copy[1])), btn);
+}
+
 export async function leaguePage(id, tab) {
   const d = await api.get(`/leagues/${id}`);
   const isMember = !!d.myRole;
@@ -115,6 +138,7 @@ function overviewTab(d) {
   }
 
   return h('div',
+    hostPromptBanner(d.prompt, (p) => go(`#/r/${p.roundId}`)),
     d.status === 'draft' ? h('div.callout', { style: { marginBottom: '18px' } },
       h('strong', 'This league hasn\'t started. '),
       d.canHost ? 'Invite players, then start it from Settings. Rounds are scheduled back to back from the start time.'

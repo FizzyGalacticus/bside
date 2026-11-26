@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -100,6 +101,11 @@ func (s *Service) Submit(ctx context.Context, actor Actor, roundID int64, in Sub
 		if store.IsUniqueViolation(err) {
 			return apperr.Conflict("someone already submitted that exact song this round; pick another!")
 		}
+		if err != nil {
+			return err
+		}
+		// Submitting means they're playing after all.
+		_, err = tx.Exec(ctx, `DELETE FROM round_skips WHERE round_id = ? AND user_id = ?`, roundID, actor.ID)
 		return err
 	})
 	if err != nil {
@@ -305,6 +311,9 @@ type RoundView struct {
 	MyBallot       []BallotEntry `json:"myBallot"`
 	RequiredPoints int           `json:"requiredPoints"`
 	Placements     []Placement   `json:"placements,omitempty"`
+	Skipping       bool          `json:"skipping"`
+	Skipped        []UserRef     `json:"skipped"`
+	Prompt         *HostPrompt   `json:"prompt,omitempty"`
 }
 
 // GetRound builds the round page for the actor, hiding identities and
@@ -328,6 +337,22 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 		return nil, err
 	}
 	v.Members = len(members)
+	if v.CanHost {
+		if v.Prompt, err = s.hostPrompt(ctx, a.league, v.Rounds); err != nil {
+			return nil, err
+		}
+	}
+	skips, err := queryIDs(ctx, s.db, `SELECT user_id FROM round_skips WHERE round_id = ?`, roundID)
+	if err != nil {
+		return nil, err
+	}
+	v.Skipped = []UserRef{}
+	for _, m := range members {
+		if slices.Contains(skips, m.ID) {
+			v.Skipped = append(v.Skipped, m.UserRef)
+			v.Skipping = v.Skipping || m.ID == actor.ID
+		}
+	}
 	canSeeActive := a.member() || actor.Admin
 	if r.Status == RoundUpcoming || (!canSeeActive && r.Status != RoundFinished) {
 		return v, nil

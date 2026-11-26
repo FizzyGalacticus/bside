@@ -179,6 +179,34 @@ var migrations = [][]string{
 		){{OPTS}}`,
 		`CREATE INDEX idx_push_user ON push_subscriptions(user_id)`,
 	},
+	// 2: sign-in provider logins, round skips, host "everyone's in" notices
+	{
+		`CREATE TABLE user_identities (
+			id {{ID}},
+			user_id BIGINT NOT NULL,
+			provider VARCHAR(32) NOT NULL,
+			subject VARCHAR(255) NOT NULL,
+			email VARCHAR(320) NOT NULL,
+			name VARCHAR(255) NOT NULL,
+			created_at BIGINT NOT NULL,
+			last_login_at BIGINT NOT NULL,
+			UNIQUE (provider, subject),
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		){{OPTS}}`,
+		`CREATE INDEX idx_identities_user ON user_identities(user_id)`,
+		// players sitting a round out
+		`CREATE TABLE round_skips (
+			round_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			created_at BIGINT NOT NULL,
+			PRIMARY KEY (round_id, user_id),
+			FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		){{OPTS}}`,
+		// hosts are told once when everyone is in, if early advance is off
+		`ALTER TABLE rounds ADD COLUMN ready_sub_notified BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE rounds ADD COLUMN ready_vote_notified BOOLEAN NOT NULL DEFAULT FALSE`,
+	},
 }
 
 func (db *DB) expand(stmt string) string {

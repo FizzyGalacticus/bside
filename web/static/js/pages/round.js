@@ -5,6 +5,7 @@ import {
   userChip, sortable, debounce, durationInput, providerTag,
 } from '../ui.js';
 import { Player } from '../player.js';
+import { hostPromptBanner } from './league.js';
 
 export async function roundPage(id) {
   const v = await api.get(`/rounds/${id}`);
@@ -35,7 +36,11 @@ export async function roundPage(id) {
 
   let body;
   if (r.status === 'upcoming') {
-    body = h('div.callout', r.opensAt ? `This round opens ${fmtRelative(r.opensAt)} (${fmtDate(r.opensAt)}).` : 'This round opens after the league starts.');
+    body = h('div.stack',
+      h('div.callout', r.opensAt ? `This round opens ${fmtRelative(r.opensAt)} (${fmtDate(r.opensAt)}).` : 'This round opens after the league starts.'),
+      isMember ? skipControls(v) : null,
+      v.skipped.length ? h('div.panel', h('h3', 'Sitting this one out'), h('div.chips', v.skipped.map(userChip))) : null,
+    );
   } else if (r.status === 'submitting') {
     body = isMember || state.me.isAdmin ? submittingView(v) : h('div.callout', 'Songs are being picked. Join the league to play along.');
   } else if (!isMember && !state.me.isAdmin && r.status === 'voting') {
@@ -45,10 +50,36 @@ export async function roundPage(id) {
     body = playlistView(v, player);
   }
 
+  const prompt = v.prompt && (v.prompt.roundId === r.id || (r.status === 'finished' && v.prompt.kind === 'startNext')) ? v.prompt : null;
   return {
-    el: h('div', head, v.canHost && r.status !== 'finished' ? hostTools(v) : null, body),
+    el: h('div', head, hostPromptBanner(prompt, (p) => go(`#/r/${p.roundId}`)), v.canHost && r.status !== 'finished' ? hostTools(v) : null, body),
     cleanup: () => { timers.forEach(clearInterval); player?.stop(); document.body.style.removeProperty('--dock-h'); },
   };
+}
+
+// ---------- skipping ----------
+
+function skipControls(v) {
+  const r = v.round;
+  if (v.skipping) {
+    return h('div.callout.row.between',
+      h('span', 'You\'re sitting this round out. You can still listen and vote once the playlist is ready.'),
+      h('button.btn.sm', {
+        type: 'button',
+        onclick: async () => {
+          try { await api.del(`/rounds/${r.id}/skip`); toast('You\'re back in this round'); go(`#/r/${r.id}`); } catch (e) { toast(e.message, 'error'); }
+        },
+      }, 'Rejoin this round'));
+  }
+  if (v.mySubmissions.length) return null;
+  return h('div.row', { style: { justifyContent: 'flex-end' } },
+    h('button.btn.ghost.sm', {
+      type: 'button',
+      onclick: async () => {
+        if (!(await confirmDialog('Skip this round?', 'You won\'t get reminders to submit, and nobody waits on you. You can rejoin any time before submissions close.', 'Skip this round'))) return;
+        try { await api.post(`/rounds/${r.id}/skip`); toast('Skipped. See you next round!'); go(`#/r/${r.id}`); } catch (e) { toast(e.message, 'error'); }
+      },
+    }, 'Busy? Skip this round'));
 }
 
 // ---------- host tools ----------
@@ -158,12 +189,16 @@ function submittingView(v) {
     ))),
   ) : null;
 
+  const playing = v.members - v.skipped.length;
   return h('div.grid-2',
-    h('div.stack', isMember && left > 0 ? form : null, mine,
+    h('div.stack',
+      isMember && left > 0 && !v.skipping ? form : null, mine,
+      isMember ? skipControls(v) : null,
       isMember && left <= 0 ? h('p.callout', 'You\'re all set. The playlist unlocks when submissions close.') : null),
     h('div.panel',
-      h('h3', `${v.submitted?.length || 0} of ${plural(v.members, 'player')} have submitted`),
+      h('h3', `${v.submitted?.length || 0} of ${plural(playing, 'player')} have submitted`),
       h('div.chips', (v.submitted || []).map(userChip)),
+      v.skipped.length ? [h('h3', { style: { marginTop: '16px' } }, 'Sitting this one out'), h('div.chips', v.skipped.map(userChip))] : null,
       h('p.muted', { style: { marginTop: '12px', marginBottom: 0 } }, 'Songs stay hidden until listening starts.'),
     ),
   );

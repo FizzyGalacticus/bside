@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -155,7 +157,7 @@ func resetDB(t *testing.T, db *store.DB) {
 		return
 	}
 	ctx := context.Background()
-	tables := []string{"push_subscriptions", "notifications", "comments", "votes", "submissions", "rounds", "invites",
+	tables := []string{"round_skips", "user_identities", "push_subscriptions", "notifications", "comments", "votes", "submissions", "rounds", "invites",
 		"join_requests", "league_members", "leagues", "settings", "sessions", "users", "schema_migrations"}
 	for _, tbl := range tables {
 		stmt := "DROP TABLE IF EXISTS " + tbl
@@ -324,5 +326,101 @@ func TestLeagueLifecycle(t *testing.T) {
 	}
 	if n := len(rec.msgs[actors[1].ID]); n < 4 {
 		t.Fatalf("expected several notifications for player1, got %v", rec.msgs[actors[1].ID])
+	}
+}
+
+func TestSkipAndHostPrompts(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	accts := accounts.NewService(db)
+	rec := &recorder{msgs: map[int64][]string{}}
+	svc := NewService(db, fakeResolver{}, rec, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	clk := &clock{t: time.Unix(1_700_000_000, 0)}
+	svc.now = clk.now
+
+	var actors []Actor
+	for i := range 3 {
+		u := must(accts.Create(ctx, fmt.Sprintf("skipper%d", i), "", "password123", false))
+		actors = append(actors, Actor{ID: u.ID})
+	}
+	host := actors[0]
+	l := must(svc.Create(ctx, host, LeagueInput{
+		Name: new("No rush"), NumRounds: 2, EarlyAdvance: new(false), GapSecs: new(int64(86400)),
+		SubmissionSecs: new(int64(3 * 86400)), VotingSecs: new(int64(3 * 86400)),
+	}))
+	for _, a := range actors[1:] {
+		must(svc.Invite(ctx, host, l.ID, a.ID))
+		inv := must(svc.MyInvites(ctx, a))
+		must(svc.AcceptInvite(ctx, a, inv[0].ID))
+	}
+	must(svc.Start(ctx, host, l.ID, nil))
+	rounds := must(listRounds(ctx, db, l.ID))
+	r1, r2 := rounds[0], rounds[1]
+
+	// Player 2 pre-skips round 2 and sits out round 1.
+	if err := svc.SetSkip(ctx, actors[2], r2.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetSkip(ctx, actors[2], r1.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	sums := must(svc.MyLeagues(ctx, actors[2]))
+	if sums[0].NeedsAction != "" {
+		t.Fatalf("a skipping player shouldn't be asked to submit, got %q", sums[0].NeedsAction)
+	}
+	must(svc.Submit(ctx, actors[0], r1.ID, SubmitInput{URL: "a"}))
+	must(svc.Submit(ctx, actors[1], r1.ID, SubmitInput{URL: "b"}))
+
+	// With early advance off, the round waits and the hosts get a prompt.
+	view := must(svc.GetRound(ctx, host, r1.ID))
+	if view.Round.Status != RoundSubmitting {
+		t.Fatalf("round should wait for the host, got %s", view.Round.Status)
+	}
+	if view.Prompt == nil || view.Prompt.Kind != "startVoting" {
+		t.Fatalf("expected a startVoting prompt, got %+v", view.Prompt)
+	}
+	if len(view.Skipped) != 1 || view.Skipped[0].ID != actors[2].ID {
+		t.Fatalf("expected player 2 listed as skipping, got %+v", view.Skipped)
+	}
+	if !slices.ContainsFunc(rec.msgs[host.ID], func(m string) bool { return strings.Contains(m, "everyone has submitted") }) {
+		t.Fatalf("host should be told everyone is in: %v", rec.msgs[host.ID])
+	}
+	must(svc.Advance(ctx, host, r1.ID))
+
+	other := func(a Actor) int64 {
+		for _, e := range must(svc.GetRound(ctx, a, r1.ID)).Entries {
+			if !e.Mine {
+				return e.ID
+			}
+		}
+		return 0
+	}
+	for _, a := range actors[:2] {
+		if err := svc.Vote(ctx, a, r1.ID, []BallotEntry{{SubmissionID: other(a), Points: 5}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view = must(svc.GetRound(ctx, host, r1.ID))
+	if view.Round.Status != RoundVoting || view.Prompt == nil || view.Prompt.Kind != "showResults" {
+		t.Fatalf("expected voting with a showResults prompt, got %s %+v", view.Round.Status, view.Prompt)
+	}
+	must(svc.Advance(ctx, host, r1.ID))
+
+	// The next round waits for the one-day break; hosts can start it early.
+	d := must(svc.Get(ctx, host, l.ID))
+	if d.Prompt == nil || d.Prompt.Kind != "startNext" || d.Prompt.RoundID != r2.ID {
+		t.Fatalf("expected a startNext prompt for round 2, got %+v", d.Prompt)
+	}
+	must(svc.Advance(ctx, host, r2.ID))
+	if must(getRound(ctx, db, r2.ID)).Status != RoundSubmitting {
+		t.Fatal("round 2 should be open")
+	}
+	// Skipping can't happen once a song is in, and submitting cancels a skip.
+	must(svc.Submit(ctx, actors[2], r2.ID, SubmitInput{URL: "c"}))
+	if skipping := must(isSkipping(ctx, db, r2.ID, actors[2].ID)); skipping {
+		t.Fatal("submitting should cancel a skip")
+	}
+	if err := svc.SetSkip(ctx, actors[2], r2.ID, true); err == nil {
+		t.Fatal("skipping with a song submitted should fail")
 	}
 }

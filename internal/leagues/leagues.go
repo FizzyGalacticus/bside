@@ -484,6 +484,9 @@ func (s *Service) needsAction(ctx context.Context, l *League, r *Round, userID i
 		if err != nil || n >= l.SubmissionsPerUser {
 			return "", err
 		}
+		if skipping, err := isSkipping(ctx, s.db, r.ID, userID); err != nil || skipping {
+			return "", err
+		}
 		return "submit", nil
 	case RoundVoting:
 		var n int
@@ -542,6 +545,7 @@ type LeagueDetail struct {
 	Members   []Member    `json:"members"`
 	Standings []Standing  `json:"standings"`
 	Requests  []JoinReq   `json:"requests,omitempty"`
+	Prompt    *HostPrompt `json:"prompt,omitempty"`
 	Invites   []InviteRef `json:"invites,omitempty"`
 }
 
@@ -572,6 +576,9 @@ func (s *Service) Get(ctx context.Context, actor Actor, leagueID int64) (*League
 			return nil, err
 		}
 		if d.Invites, err = s.pendingInvites(ctx, leagueID); err != nil {
+			return nil, err
+		}
+		if d.Prompt, err = s.hostPrompt(ctx, a.league, d.Rounds); err != nil {
 			return nil, err
 		}
 	}

@@ -116,26 +116,38 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 			RoundSubmitting, now, subDue, voteDue, r.ID, RoundUpcoming); err != nil {
 			return false, false, nil, err
 		}
-		events = append(events, event{members, notify.Message{
+		p, err := loadProgress(ctx, tx, l, r, members)
+		if err != nil {
+			return false, false, nil, err
+		}
+		events = append(events, event{p.active, notify.Message{
 			Title: label + " is open",
-			Body:  "Submit your song. Submissions close " + relative(subDue, now) + ".",
+			Body:  "Submit your song, or skip this round if you're busy. Submissions close " + relative(subDue, now) + ".",
 			Link:  roundLink(r.ID),
 		}})
 		return true, false, events, s.reschedule(ctx, tx, leagueID)
 
 	case RoundSubmitting:
-		counts, err := countsByUser(ctx, tx, `SELECT user_id, COUNT(*) FROM submissions WHERE round_id = ? GROUP BY user_id`, r.ID)
+		p, err := loadProgress(ctx, tx, l, r, members)
 		if err != nil {
 			return false, false, nil, err
 		}
-		allIn := len(members) > 0
-		for _, m := range members {
-			allIn = allIn && counts[m] >= l.SubmissionsPerUser
+		if *r.SubmissionsDueAt > now && !(l.EarlyAdvance && p.allSubmitted) {
+			if p.allSubmitted && !r.ReadySub {
+				ev, err := s.readyNotice(ctx, tx, r, "ready_sub_notified", notify.Message{
+					Title: label + ": everyone has submitted",
+					Body:  "Start listening and voting now, or wait for the deadline.",
+					Link:  roundLink(r.ID),
+				})
+				if err != nil {
+					return false, false, nil, err
+				}
+				events = append(events, ev)
+			}
+			_, _, rem, err := s.remind(ctx, tx, l, r, p.active, p.submitted, now)
+			return false, false, append(events, rem...), err
 		}
-		if *r.SubmissionsDueAt > now && !(l.EarlyAdvance && allIn) {
-			return s.remind(ctx, tx, l, r, members, counts, now)
-		}
-		if len(counts) == 0 {
+		if len(p.submitted) == 0 {
 			if _, err := tx.Exec(ctx, `UPDATE rounds SET status = ?, submissions_due_at = ?, votes_due_at = ? WHERE id = ?`,
 				RoundFinished, now, now, r.ID); err != nil {
 				return false, false, nil, err
@@ -160,20 +172,24 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 		return true, false, events, s.reschedule(ctx, tx, leagueID)
 
 	case RoundVoting:
-		submitters, err := countsByUser(ctx, tx, `SELECT user_id, COUNT(*) FROM submissions WHERE round_id = ? GROUP BY user_id`, r.ID)
+		p, err := loadProgress(ctx, tx, l, r, members)
 		if err != nil {
 			return false, false, nil, err
 		}
-		voters, err := countsByUser(ctx, tx, `SELECT voter_id, COUNT(*) FROM votes WHERE round_id = ? GROUP BY voter_id`, r.ID)
-		if err != nil {
-			return false, false, nil, err
-		}
-		allVoted := true
-		for uid := range submitters {
-			allVoted = allVoted && voters[uid] > 0
-		}
-		if *r.VotesDueAt > now && !(l.EarlyAdvance && allVoted) {
-			return s.remind(ctx, tx, l, r, members, voters, now)
+		if *r.VotesDueAt > now && !(l.EarlyAdvance && p.allVoted) {
+			if p.allVoted && !r.ReadyVote {
+				ev, err := s.readyNotice(ctx, tx, r, "ready_vote_notified", notify.Message{
+					Title: label + ": all votes are in",
+					Body:  "Show the results now, or wait for the deadline.",
+					Link:  roundLink(r.ID),
+				})
+				if err != nil {
+					return false, false, nil, err
+				}
+				events = append(events, ev)
+			}
+			_, _, rem, err := s.remind(ctx, tx, l, r, p.active, p.voted, now)
+			return false, false, append(events, rem...), err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE rounds SET status = ?, votes_due_at = ? WHERE id = ?`, RoundFinished, now, r.ID); err != nil {
 			return false, false, nil, err
@@ -186,6 +202,16 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 		return true, false, events, s.reschedule(ctx, tx, leagueID)
 	}
 	return false, false, nil, nil
+}
+
+// readyNotice marks a round's "everyone is done" flag and returns a
+// notification for its hosts.
+func (s *Service) readyNotice(ctx context.Context, tx store.Querier, r *Round, col string, msg notify.Message) (event, error) {
+	if _, err := tx.Exec(ctx, `UPDATE rounds SET `+col+` = ? WHERE id = ?`, true, r.ID); err != nil {
+		return event{}, err
+	}
+	hosts, err := hostIDs(ctx, tx, r.LeagueID)
+	return event{hosts, msg}, err
 }
 
 // reminderWindow is how long before a deadline reminders go out. Short

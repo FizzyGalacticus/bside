@@ -15,13 +15,15 @@ import (
 )
 
 const roundCols = `id, league_id, seq, title, description, status, submission_secs, voting_secs,
-	opens_at, submissions_due_at, votes_due_at, reminded_sub, reminded_vote, created_at`
+	opens_at, submissions_due_at, votes_due_at, reminded_sub, reminded_vote, created_at,
+	ready_sub_notified, ready_vote_notified`
 
 func scanRound(row rowScanner) (*Round, error) {
 	var r Round
 	var opens, subDue, voteDue sql.NullInt64
 	err := row.Scan(&r.ID, &r.LeagueID, &r.Seq, &r.Title, &r.Description, &r.Status, &r.SubmissionSecs,
-		&r.VotingSecs, &opens, &subDue, &voteDue, &r.RemindedSub, &r.RemindedVote, &r.CreatedAt)
+		&r.VotingSecs, &opens, &subDue, &voteDue, &r.RemindedSub, &r.RemindedVote, &r.CreatedAt,
+		&r.ReadySub, &r.ReadyVote)
 	if err != nil {
 		return nil, store.NotFound(err)
 	}

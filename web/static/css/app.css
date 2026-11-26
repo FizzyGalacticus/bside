@@ -389,6 +389,16 @@ table.table { width: 100%; border-collapse: collapse; }
 .auth-hero { text-align: center; margin-bottom: 22px; }
 .auth-hero .record { margin: 0 auto 18px; width: 96px; height: 96px; }
 
+.provider-btn { width: 100%; justify-content: center; padding: 11px 16px; }
+.provider-btn i { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+.provider-btn.google i { background: #4285f4; }
+.provider-btn.discord i { background: #5865f2; }
+.provider-btn.oidc i { background: var(--groove); }
+.divider { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: .88rem; margin: 18px 0; }
+.divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.callout.prompt { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; border-color: color-mix(in srgb, var(--label) 55%, var(--line)); margin-bottom: 20px; }
+.callout.prompt > div { flex: 1 1 260px; }
+
 /* ---------- misc ---------- */
 .empty {
   padding: 32px 20px; text-align: center; border: 1px dashed var(--line); border-radius: var(--r-lg); color: var(--muted);

@@ -23,8 +23,13 @@ export function leagueSettingsForm(league = DEFAULTS, { isNew = false } = {}) {
   const indefinite = check('Keep it going indefinitely', league.indefinite, 'No final round: hosts add rounds as they go, and end the league whenever they like.');
   const anon = check('Hide who submitted what until results', league.anonymous, 'Names on songs and on "show now" comments appear once voting closes.');
   const penalize = check("Zero out points for players who don't vote", league.penalizeNoVote, 'Their song still shows its votes, but they score nothing for the round.');
-  const early = check('Move on early when everyone is done', league.earlyAdvance, 'Close submissions once everyone has submitted, and voting once every submitter has voted.');
-  const applyUpcoming = isNew ? null : check('Also apply the new windows to upcoming rounds', false);
+  const early = check('Move on automatically when everyone is done', league.earlyAdvance,
+    'Starts voting as soon as everyone (except players skipping the round) has submitted, and shows results once every submitter has voted. When off, hosts get a notification and a button to move on early instead.');
+  const applyUpcoming = isNew ? null : check(
+    'Update rounds that haven\'t started yet',
+    false,
+    'The windows above are the defaults for new rounds. Check this to also give every upcoming round these submission and voting windows, replacing any custom lengths. Rounds that are open or finished keep their deadlines; use Push back on the round page to change those.',
+  );
 
   const el = h('div',
     h('fieldset', h('legend', 'Basics'),

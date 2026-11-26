@@ -81,6 +81,8 @@ type Round struct {
 	VotesDueAt       *int64 `json:"votesDueAt"`
 	RemindedSub      bool   `json:"-"`
 	RemindedVote     bool   `json:"-"`
+	ReadySub         bool   `json:"-"`
+	ReadyVote        bool   `json:"-"`
 	CreatedAt        int64  `json:"createdAt"`
 }
 

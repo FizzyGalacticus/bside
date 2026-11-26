@@ -13,6 +13,9 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
 - **Accounts**: anyone can sign up, or you can turn sign-ups off. The first
   account created becomes the **superuser**, who can manage every user, league,
   round, song and comment.
+- **Sign in with Google, Discord or any OpenID Connect server** (Authentik,
+  Authelia, Keycloak, ...), alongside or instead of passwords. See
+  [Sign-in providers](#sign-in-providers).
 - **Leagues**: title and theme, songs per player, a points budget per voter and
   a cap per song, submission and voting windows, an optional break between
   rounds, and either a fixed number of rounds or an **indefinite** league.
@@ -22,6 +25,13 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
 - **Pushing deadlines**: hosts can push either deadline back or move it up by
   any number of minutes, hours or days. Later rounds shift to match. Hosts can
   also close a phase early.
+- **Moving on early**: a league can move on automatically once everyone has
+  submitted or voted. If that's turned off, hosts get a notification and a
+  "Start voting now" / "Show results now" button instead. When the next round
+  is waiting on a scheduled break, hosts can start it right away.
+- **Skipping a round**: players who are busy can sit a round out (even before
+  it opens). They don't get submission reminders and nobody waits on them, and
+  they can rejoin any time before submissions close.
 - **Public leagues** show up in a searchable Discover page, and players can ask
   to join. Hosts invite people by searching for their username or name.
 - **A single player** plays Spotify, YouTube and Apple Music songs in order.
@@ -85,8 +95,64 @@ Every setting is a flag on `bside serve` or a `BSIDE_*` environment variable.
 | `BSIDE_PUSH_SUBJECT` | base URL | Contact (`mailto:` or `https:`) sent to push services |
 | `BSIDE_ADMIN_USERNAME` / `BSIDE_ADMIN_PASSWORD` | | Optional: at startup, create this superuser (or reset its password) |
 | `BSIDE_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+| `BSIDE_GOOGLE_CLIENT_ID` / `BSIDE_GOOGLE_CLIENT_SECRET` | | Enables "Sign in with Google" |
+| `BSIDE_DISCORD_CLIENT_ID` / `BSIDE_DISCORD_CLIENT_SECRET` | | Enables "Sign in with Discord" |
+| `BSIDE_OIDC_ISSUER` / `BSIDE_OIDC_CLIENT_ID` / `BSIDE_OIDC_CLIENT_SECRET` | | Enables a generic OpenID Connect provider |
+| `BSIDE_OIDC_NAME` | `Single sign-on` | Button label for the OpenID Connect provider, e.g. `Authentik` |
+| `BSIDE_OIDC_SCOPES` | `openid profile email` | Scopes requested from the OpenID Connect provider |
 
 The schema is created and migrated automatically on startup.
+
+## Sign-in providers
+
+Each provider needs `BSIDE_BASE_URL` set to your public `https://` URL and an
+app registered with the provider. Register this **redirect URI** (also shown
+on Admin > Site, and in the startup log):
+
+```
+https://<your bside domain>/api/auth/oauth/<google|discord|oidc>/callback
+```
+
+**Google**
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials),
+   create a project, set up the OAuth consent screen (External, with the
+   `openid`, `email` and `profile` scopes), and publish it. These basic scopes
+   don't need Google's review; in "Testing" mode only listed test users can
+   sign in.
+2. Create an **OAuth client ID** of type *Web application* and add the
+   redirect URI above.
+3. Set `BSIDE_GOOGLE_CLIENT_ID` and `BSIDE_GOOGLE_CLIENT_SECRET`.
+
+**Discord**
+
+1. In the [Discord developer portal](https://discord.com/developers/applications),
+   create an application and open **OAuth2**.
+2. Add the redirect URI above and copy the client ID and secret.
+3. Set `BSIDE_DISCORD_CLIENT_ID` and `BSIDE_DISCORD_CLIENT_SECRET`.
+
+**Generic OpenID Connect** (Authentik, Authelia, Keycloak, Zitadel, ...)
+
+1. Create an OAuth2/OpenID client (confidential, authorization code flow) with
+   the redirect URI above.
+2. Set `BSIDE_OIDC_ISSUER` to the issuer URL (the part before
+   `/.well-known/openid-configuration`), plus `BSIDE_OIDC_CLIENT_ID`,
+   `BSIDE_OIDC_CLIENT_SECRET` and a button label in `BSIDE_OIDC_NAME`.
+
+How it behaves:
+
+- The first time someone signs in with a provider, they pick a B-Side username
+  and get an account without a password (they can add one later in Settings).
+  This follows the sign-up policy: with sign-ups closed, only accounts that
+  already exist can sign in.
+- Existing users connect providers under **Settings > Connected accounts**.
+  Accounts are **never** linked automatically by matching email addresses,
+  since that would let anyone who controls an email at one provider take over
+  an account.
+- Nobody can disconnect their last way of signing in. The superuser can see
+  and remove any user's connected sign-ins (Admin > Users > Sign-ins).
+- Admin > Site can turn individual providers off, or turn off password sign-in
+  for everyone except superusers.
 
 ## Docker
 
@@ -182,7 +248,8 @@ always needs a click.
 ```
 cmd/bside        entry point and CLI subcommands
 internal/store      DB connection, dialect handling, migrations
-internal/accounts   users, passwords (bcrypt), sessions
+internal/accounts   users, passwords (bcrypt), sessions, linked sign-ins
+internal/sso        Google / Discord / OpenID Connect sign-in
 internal/leagues    leagues, rounds, scheduling, voting, scoring, stats
 internal/music      Spotify / YouTube / Apple Music link parsing and metadata
 internal/notify     in-app notifications and push fan-out
