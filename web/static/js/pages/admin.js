@@ -37,6 +37,7 @@ async function usersTab() {
           h('td', toggle('disabled', 'Disabled')),
           h('td', h('div.row',
             h('button.btn.ghost.sm', { type: 'button', onclick: () => resetPassword(u) }, 'Reset password'),
+            h('button.btn.ghost.sm', { type: 'button', onclick: () => showLogins(u) }, 'Sign-ins'),
             self ? null : h('button.btn.danger.sm', {
               type: 'button',
               onclick: async () => {
@@ -65,6 +66,29 @@ async function usersTab() {
       { label: 'Set password', kind: 'primary', handler: async () => { await api.patch(`/admin/users/${u.id}`, { password: pw.value }); return true; } },
     ]);
     if (ok) toast('Password reset');
+  }
+
+  async function showLogins(u) {
+    const box = h('div', loading());
+    const render = async () => {
+      const logins = await api.get(`/admin/users/${u.id}/logins`);
+      mount(box,
+        h('p.muted', u.hasPassword ? 'Has a password.' : 'No password set.'),
+        logins.length ? h('ul.list', logins.map((l) => h('li',
+          h('div.grow', h('strong', l.providerName), h('div.muted', l.email || l.name), h('small.faint', `Last used ${fmtDay(l.lastLoginAt)}`)),
+          h('button.btn.danger.sm', {
+            type: 'button',
+            onclick: async () => {
+              if (!(await confirmDialog(`Disconnect ${l.providerName}?`, `@${u.username} won't be able to sign in with it.`, 'Disconnect', true))) return;
+              await api.del(`/admin/users/${u.id}/logins/${l.id}`);
+              toast('Disconnected');
+              render();
+            },
+          }, 'Disconnect')))) : h('p.muted', 'No sign-in providers connected.'),
+      );
+    };
+    render();
+    await modal(`Sign-ins for @${u.username}`, box, [{ label: 'Close', kind: 'primary', value: true }]);
   }
 
   async function createUser() {
@@ -119,15 +143,36 @@ async function leaguesTab() {
 }
 
 async function siteTab() {
-  const settings = await api.get('/admin/settings');
+  let settings = await api.get('/admin/settings');
   const signups = check('Allow new sign-ups', settings.signupsOpen, 'When off, only superusers can create accounts.');
-  signups.input.addEventListener('change', async () => {
-    try { await api.put('/admin/settings', { signupsOpen: signups.input.checked }); toast('Saved'); } catch (e) { toast(e.message, 'error'); }
-  });
+  const passwords = check('Allow signing in with a password', settings.passwordLogin,
+    'When off, players must use a sign-in provider below. Superusers can always use their password, so nobody gets locked out.');
+  const providerChecks = (settings.providers || []).map((p) => ({
+    id: p.id,
+    ...check(`Sign in with ${p.name}`, !settings.disabledProviders.includes(p.id),
+      `Callback URL to register with the provider: ${settings.baseUrl}/api/auth/oauth/${p.id}/callback`),
+  }));
+  const save = async (e) => {
+    try {
+      settings = await api.put('/admin/settings', {
+        signupsOpen: signups.input.checked,
+        passwordLogin: passwords.input.checked,
+        disabledProviders: providerChecks.filter((p) => !p.input.checked).map((p) => p.id),
+      });
+      toast('Saved');
+    } catch (err) {
+      toast(err.message, 'error');
+      e.target.checked = !e.target.checked;
+    }
+  };
+  [signups, passwords, ...providerChecks].forEach((c) => c.input.addEventListener('change', save));
   const title = h('input', { type: 'text', maxlength: 120 });
   const body = h('textarea', { maxlength: 1000 });
   return h('div.grid-2',
-    h('div.panel', h('h2', 'Accounts'), signups.el),
+    h('div.panel', h('h2', 'Accounts'), signups.el, passwords.el,
+      h('h3', { style: { marginTop: '18px' } }, 'Sign-in providers'),
+      providerChecks.length ? providerChecks.map((p) => p.el)
+        : h('p.muted', 'None configured. Set BSIDE_GOOGLE_CLIENT_ID, BSIDE_DISCORD_CLIENT_ID or BSIDE_OIDC_ISSUER (with their secrets) to add "Sign in with" buttons. See the README.')),
     h('div.panel',
       h('h2', 'Message everyone'),
       h('p.muted', 'Sends a notification to every active user.'),

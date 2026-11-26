@@ -2,11 +2,13 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/FizzyGalacticus/bside/internal/accounts"
 	"github.com/FizzyGalacticus/bside/internal/apperr"
 	"github.com/FizzyGalacticus/bside/internal/leagues"
 	"github.com/FizzyGalacticus/bside/internal/notify"
+	"github.com/FizzyGalacticus/bside/internal/sso"
 	"github.com/FizzyGalacticus/bside/internal/webpush"
 )
 
@@ -16,6 +18,8 @@ func (s *Server) getConfig(r *http.Request, u *accounts.User) (any, error) {
 	return map[string]any{
 		"signupsOpen":    s.accounts.SignupsOpen(r.Context()),
 		"firstRun":       s.accounts.FirstRun(r.Context()),
+		"passwordLogin":  s.accounts.PasswordLoginAllowed(r.Context()),
+		"loginProviders": providerInfos(s.enabledProviders(r.Context())),
 		"vapidPublicKey": s.notify.PublicKey(),
 		"providers":      s.music.Names(),
 		"version":        s.cfg.Version,
@@ -30,14 +34,9 @@ type credentials struct {
 }
 
 func (s *Server) startSession(r *http.Request, u *accounts.User) (any, error) {
-	token, expires, err := s.accounts.CreateSession(r.Context(), u.ID)
-	if err != nil {
+	if err := s.issueSession(writerFrom(r), r, u); err != nil {
 		return nil, err
 	}
-	http.SetCookie(writerFrom(r), &http.Cookie{
-		Name: sessionCookie, Value: token, Path: "/", Expires: expires,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: s.secureCookies(r),
-	})
 	return u, nil
 }
 
@@ -439,6 +438,16 @@ func (s *Server) advanceRound(r *http.Request, u *accounts.User) (any, error) {
 	return s.leagues.Advance(r.Context(), actor(u), id)
 }
 
+func (s *Server) skipRound(skip bool) handlerFunc {
+	return func(r *http.Request, u *accounts.User) (any, error) {
+		id, err := pathID(r, "id")
+		if err != nil {
+			return nil, err
+		}
+		return nil, s.leagues.SetSkip(r.Context(), actor(u), id, skip)
+	}
+}
+
 func (s *Server) submit(r *http.Request, u *accounts.User) (any, error) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -553,21 +562,44 @@ func (s *Server) adminLeagues(r *http.Request, u *accounts.User) (any, error) {
 	return s.leagues.AdminList(r.Context(), actor(u), r.URL.Query().Get("q"), queryInt(r, "limit", 50, 200), queryInt(r, "offset", 0, 1<<30))
 }
 
+type siteSettings struct {
+	SignupsOpen       bool               `json:"signupsOpen"`
+	PasswordLogin     bool               `json:"passwordLogin"`
+	DisabledProviders []string           `json:"disabledProviders"`
+	Providers         []sso.ProviderInfo `json:"providers,omitempty"`
+	BaseURL           string             `json:"baseUrl,omitempty"`
+}
+
 func (s *Server) adminSettings(r *http.Request, _ *accounts.User) (any, error) {
-	return map[string]any{"signupsOpen": s.accounts.SignupsOpen(r.Context())}, nil
+	ctx := r.Context()
+	return siteSettings{
+		SignupsOpen:       s.accounts.SignupsOpen(ctx),
+		PasswordLogin:     s.accounts.PasswordLoginAllowed(ctx),
+		DisabledProviders: append([]string{}, s.disabledProviders(ctx)...),
+		Providers:         providerInfos(s.providers),
+		BaseURL:           s.cfg.BaseURL,
+	}, nil
 }
 
 func (s *Server) adminSaveSettings(r *http.Request, _ *accounts.User) (any, error) {
-	var body struct {
-		SignupsOpen bool `json:"signupsOpen"`
-	}
+	var body siteSettings
 	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
-	if err := s.accounts.SetSignupsOpen(r.Context(), body.SignupsOpen); err != nil {
+	ctx := r.Context()
+	if !body.PasswordLogin && len(s.providers) == len(body.DisabledProviders) {
+		return nil, apperr.BadRequest("turn on at least one sign-in provider before turning off passwords")
+	}
+	if err := s.accounts.SetSignupsOpen(ctx, body.SignupsOpen); err != nil {
 		return nil, err
 	}
-	return body, nil
+	if err := s.accounts.SetPasswordLoginAllowed(ctx, body.PasswordLogin); err != nil {
+		return nil, err
+	}
+	if err := s.db.SetSetting(ctx, settingDisabledProvider, strings.Join(body.DisabledProviders, ",")); err != nil {
+		return nil, err
+	}
+	return s.adminSettings(r, nil)
 }
 
 func (s *Server) adminBroadcast(r *http.Request, _ *accounts.User) (any, error) {

@@ -18,6 +18,7 @@ import (
 	"github.com/FizzyGalacticus/bside/internal/leagues"
 	"github.com/FizzyGalacticus/bside/internal/music"
 	"github.com/FizzyGalacticus/bside/internal/notify"
+	"github.com/FizzyGalacticus/bside/internal/sso"
 	"github.com/FizzyGalacticus/bside/internal/store"
 )
 
@@ -36,28 +37,36 @@ type Config struct {
 
 // Server wires HTTP routes to the application services.
 type Server struct {
-	cfg      Config
-	db       *store.DB
-	accounts *accounts.Service
-	leagues  *leagues.Service
-	notify   *notify.Service
-	music    *music.Registry
-	log      *slog.Logger
-	static   *staticFiles
-	limiter  *rateLimiter
+	cfg       Config
+	db        *store.DB
+	accounts  *accounts.Service
+	leagues   *leagues.Service
+	notify    *notify.Service
+	music     *music.Registry
+	log       *slog.Logger
+	static    *staticFiles
+	limiter   *rateLimiter
+	providers []sso.Provider
+	signer    *sso.Signer
 }
 
 // New builds the HTTP server.
-func New(cfg Config, db *store.DB, acc *accounts.Service, lg *leagues.Service, nt *notify.Service,
-	reg *music.Registry, assets fs.FS, log *slog.Logger) (*Server, error) {
+func New(ctx context.Context, cfg Config, db *store.DB, acc *accounts.Service, lg *leagues.Service, nt *notify.Service,
+	reg *music.Registry, providers []sso.Provider, assets fs.FS, log *slog.Logger) (*Server, error) {
 	static, err := loadStatic(assets)
+	if err != nil {
+		return nil, err
+	}
+	key, err := loadSigningKey(ctx, db)
 	if err != nil {
 		return nil, err
 	}
 	return &Server{
 		cfg: cfg, db: db, accounts: acc, leagues: lg, notify: nt, music: reg, log: log,
-		static:  static,
-		limiter: newRateLimiter(10, time.Minute),
+		static:    static,
+		limiter:   newRateLimiter(10, time.Minute),
+		providers: providers,
+		signer:    sso.NewSigner(key),
 	}, nil
 }
 
@@ -71,11 +80,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/register", s.api(s.register, false))
 	mux.HandleFunc("POST /api/auth/login", s.api(s.login, false))
 	mux.HandleFunc("POST /api/auth/logout", s.api(s.logout, false))
+	mux.HandleFunc("GET /api/auth/oauth/{provider}/start", s.oauthStart)
+	mux.HandleFunc("GET /api/auth/oauth/{provider}/callback", s.oauthCallback)
+	mux.HandleFunc("GET /api/auth/oauth/pending", s.api(s.pendingSignup, false))
+	mux.HandleFunc("DELETE /api/auth/oauth/pending", s.api(s.cancelPending, false))
+	mux.HandleFunc("POST /api/auth/oauth/complete", s.api(s.completeSignup, false))
 
 	// Account
 	mux.HandleFunc("GET /api/me", s.api(s.me, true))
 	mux.HandleFunc("PATCH /api/me", s.api(s.updateMe, true))
 	mux.HandleFunc("POST /api/me/password", s.api(s.changePassword, true))
+	mux.HandleFunc("GET /api/me/logins", s.api(s.myLogins, true))
+	mux.HandleFunc("DELETE /api/me/logins/{id}", s.api(s.unlinkMine, true))
 	mux.HandleFunc("GET /api/users", s.api(s.searchUsers, true))
 	mux.HandleFunc("GET /api/users/{username}", s.api(s.userStats, true))
 
@@ -114,6 +130,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/rounds/{id}", s.api(s.deleteRound, true))
 	mux.HandleFunc("POST /api/rounds/{id}/push", s.api(s.pushRound, true))
 	mux.HandleFunc("POST /api/rounds/{id}/advance", s.api(s.advanceRound, true))
+	mux.HandleFunc("POST /api/rounds/{id}/skip", s.api(s.skipRound(true), true))
+	mux.HandleFunc("DELETE /api/rounds/{id}/skip", s.api(s.skipRound(false), true))
 	mux.HandleFunc("POST /api/rounds/{id}/submissions", s.api(s.submit, true))
 	mux.HandleFunc("POST /api/rounds/{id}/ballot", s.api(s.vote, true))
 	mux.HandleFunc("DELETE /api/submissions/{id}", s.api(s.deleteSubmission, true))
@@ -126,6 +144,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/users", s.admin(s.adminCreateUser))
 	mux.HandleFunc("PATCH /api/admin/users/{id}", s.admin(s.adminEditUser))
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.admin(s.adminDeleteUser))
+	mux.HandleFunc("GET /api/admin/users/{id}/logins", s.admin(s.adminUserLogins))
+	mux.HandleFunc("DELETE /api/admin/users/{id}/logins/{loginId}", s.admin(s.adminUnlink))
 	mux.HandleFunc("GET /api/admin/leagues", s.admin(s.adminLeagues))
 	mux.HandleFunc("GET /api/admin/settings", s.admin(s.adminSettings))
 	mux.HandleFunc("PUT /api/admin/settings", s.admin(s.adminSaveSettings))

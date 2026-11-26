@@ -153,6 +153,13 @@ document.addEventListener('visibilitychange', pollNotifications);
     mount(app, h('div.empty', h('h3', "Can't reach B-Side"), h('p', e.message)));
     return;
   }
+  // Messages from the sign-in provider round trip arrive as query params.
+  const params = new URLSearchParams(location.search);
+  const authError = params.get('auth_error'), authNotice = params.get('auth_notice');
+  if (authError || authNotice) {
+    history.replaceState(null, '', '/' + location.hash);
+    setTimeout(() => toast(authError || authNotice, authError ? 'error' : 'info'), 300);
+  }
   render();
   pollNotifications();
   setInterval(pollNotifications, 60_000);

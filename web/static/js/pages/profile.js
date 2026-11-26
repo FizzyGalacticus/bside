@@ -1,6 +1,6 @@
 import { api } from '../api.js';
 import { state, go, refreshMe, push } from '../state.js';
-import { h, mount, toast, field, avatar, fmtDay, plural, ordinal, providerTag, userChip, empty } from '../ui.js';
+import { h, mount, toast, field, avatar, fmtDay, plural, ordinal, providerTag, userChip, empty, confirmDialog } from '../ui.js';
 
 function podium(p, label) {
   return h('div.panel',
@@ -75,7 +75,7 @@ function leagueFold(l) {
 export async function settingsPage() {
   const me = state.me;
   const display = h('input', { type: 'text', value: me.displayName, maxlength: 64, required: true });
-  const current = h('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const current = h('input', { type: 'password', autocomplete: 'current-password', required: me.hasPassword });
   const next = h('input', { type: 'password', autocomplete: 'new-password', minlength: 8, required: true });
 
   const pushBox = h('div');
@@ -108,6 +108,30 @@ export async function settingsPage() {
   }
   renderPush();
 
+  const loginsBox = h('div');
+  async function renderLogins() {
+    const data = await api.get('/me/logins');
+    const linked = new Set(data.logins.map((l) => l.provider));
+    const connectable = data.available.filter((p) => !linked.has(p.id));
+    mount(loginsBox,
+      data.logins.length ? h('ul.list', data.logins.map((l) => h('li',
+        h('div.grow', h('strong', l.providerName), h('div.muted', l.email || l.name || 'Connected'),
+          h('small.faint', `Connected ${fmtDay(l.createdAt)}, last used ${fmtDay(l.lastLoginAt)}`)),
+        h('button.btn.ghost.sm', {
+          type: 'button',
+          onclick: async () => {
+            if (!(await confirmDialog(`Disconnect ${l.providerName}?`, 'You won\'t be able to sign in with it until you connect it again.', 'Disconnect', true))) return;
+            try { await api.del(`/me/logins/${l.id}`); toast(`${l.providerName} disconnected`); renderLogins(); } catch (e) { toast(e.message, 'error'); }
+          },
+        }, 'Disconnect'),
+      ))) : h('p.muted', 'No sign-in providers are connected yet.'),
+      connectable.length ? h('div.row', { style: { marginTop: '12px' } }, connectable.map((p) => h('a.btn.provider-btn', {
+        class: p.id, style: { width: 'auto' }, href: `/api/auth/oauth/${encodeURIComponent(p.id)}/start?mode=link`,
+      }, h('i', { 'aria-hidden': 'true' }), `Connect ${p.name}`))) : null,
+    );
+  }
+  renderLogins();
+
   return h('div',
     h('div.page-head', h('div', h('h1', 'Settings'), h('p', `Signed in as @${me.username}`))),
     h('div.grid-2',
@@ -124,14 +148,21 @@ export async function settingsPage() {
             try {
               await api.post('/me/password', { current: current.value, new: next.value });
               current.value = next.value = '';
-              toast('Password changed');
+              toast(me.hasPassword ? 'Password changed' : 'Password set');
+              if (!me.hasPassword) { await refreshMe(); go('#/settings'); }
             } catch (err) { toast(err.message, 'error'); }
           },
-        }, h('h2', 'Password'), field('Current password', current), field('New password', next, 'At least 8 characters.'),
-        h('button.btn', { type: 'submit' }, 'Change password')),
+        }, h('h2', 'Password'),
+        me.hasPassword ? field('Current password', current)
+          : h('p.muted', 'You sign in with a connected account. Set a password if you\'d like another way in.'),
+        field('New password', next, 'At least 8 characters.'),
+        h('button.btn', { type: 'submit' }, me.hasPassword ? 'Change password' : 'Set password')),
       ),
       h('div.stack',
         h('div.panel', h('h2', 'Notifications'), pushBox),
+        h('div.panel', h('h2', 'Connected accounts'),
+          h('p.muted', 'Sign in with these instead of a password. Accounts are only connected when you do it here; B-Side never links them by email.'),
+          loginsBox),
         h('div.panel', h('h2', 'Sign out'),
           h('button.btn', {
             type: 'button',

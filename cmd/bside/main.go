@@ -33,6 +33,7 @@ import (
 	"github.com/FizzyGalacticus/bside/internal/leagues"
 	"github.com/FizzyGalacticus/bside/internal/music"
 	"github.com/FizzyGalacticus/bside/internal/notify"
+	"github.com/FizzyGalacticus/bside/internal/sso"
 	"github.com/FizzyGalacticus/bside/internal/store"
 	"github.com/FizzyGalacticus/bside/web"
 )
@@ -122,7 +123,11 @@ func serve(args []string) error {
 	}
 	reg := music.NewRegistry()
 	lg := leagues.NewService(db, reg, nt, log)
-	srv, err := httpapi.New(httpapi.Config{BaseURL: cfg.BaseURL, Version: version}, db, acc, lg, nt, reg, web.Static(), log)
+	providers := sso.NewProviders(cfg.SSO, nil)
+	for _, p := range providers {
+		log.Info("sign-in provider enabled", "provider", p.ID(), "callback", cfg.BaseURL+"/api/auth/oauth/"+p.ID()+"/callback")
+	}
+	srv, err := httpapi.New(ctx, httpapi.Config{BaseURL: cfg.BaseURL, Version: version}, db, acc, lg, nt, reg, providers, web.Static(), log)
 	if err != nil {
 		return err
 	}

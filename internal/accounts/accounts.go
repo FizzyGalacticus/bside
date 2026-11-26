@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +24,10 @@ import (
 // SessionTTL is how long a login lasts.
 const SessionTTL = 30 * 24 * time.Hour
 
-const settingSignupsOpen = "signups_open"
+const (
+	settingSignupsOpen   = "signups_open"
+	settingPasswordLogin = "password_login"
+)
 
 var usernameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{1,30}[a-z0-9]$`)
 
@@ -35,6 +39,7 @@ type User struct {
 	IsAdmin     bool   `json:"isAdmin"`
 	Disabled    bool   `json:"disabled"`
 	CreatedAt   int64  `json:"createdAt"`
+	HasPassword bool   `json:"hasPassword"`
 }
 
 // Service implements account operations.
@@ -48,11 +53,11 @@ func NewService(db *store.DB) *Service {
 	return &Service{db: db, now: time.Now}
 }
 
-const userCols = `id, username, display_name, is_admin, disabled, created_at`
+const userCols = `id, username, display_name, is_admin, disabled, created_at, password_hash <> ''`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.Disabled, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.Disabled, &u.CreatedAt, &u.HasPassword)
 	if err != nil {
 		return nil, store.NotFound(err)
 	}
@@ -107,6 +112,18 @@ func (s *Service) SignupsOpen(ctx context.Context) bool {
 	return err != nil || v != "false"
 }
 
+// PasswordLoginAllowed reports whether non-superusers may sign in (or sign
+// up) with a password. When off, they must use a sign-in provider.
+func (s *Service) PasswordLoginAllowed(ctx context.Context) bool {
+	v, err := s.db.GetSetting(ctx, settingPasswordLogin)
+	return err != nil || v != "false"
+}
+
+// SetPasswordLoginAllowed toggles password sign-in for non-superusers.
+func (s *Service) SetPasswordLoginAllowed(ctx context.Context, on bool) error {
+	return s.db.SetSetting(ctx, settingPasswordLogin, strconv.FormatBool(on))
+}
+
 // SetSignupsOpen toggles self-registration.
 func (s *Service) SetSignupsOpen(ctx context.Context, open bool) error {
 	v := "true"
@@ -137,6 +154,9 @@ func (s *Service) Register(ctx context.Context, username, displayName, password 
 	}
 	if count > 0 && !s.SignupsOpen(ctx) {
 		return nil, apperr.Forbidden("sign-ups are currently closed")
+	}
+	if count > 0 && !s.PasswordLoginAllowed(ctx) {
+		return nil, apperr.Forbidden("password sign-ups are turned off; use one of the sign-in buttons")
 	}
 	return s.Create(ctx, username, displayName, password, count == 0)
 }
@@ -192,10 +212,10 @@ func (s *Service) EnsureSuperuser(ctx context.Context, username, password string
 func (s *Service) Authenticate(ctx context.Context, username, password string) (*User, error) {
 	var id int64
 	var hash string
-	var disabled bool
-	err := s.db.QueryRow(ctx, `SELECT id, password_hash, disabled FROM users WHERE username = ?`,
-		NormalizeUsername(username)).Scan(&id, &hash, &disabled)
-	if err != nil {
+	var disabled, admin bool
+	err := s.db.QueryRow(ctx, `SELECT id, password_hash, disabled, is_admin FROM users WHERE username = ?`,
+		NormalizeUsername(username)).Scan(&id, &hash, &disabled, &admin)
+	if err != nil || hash == "" {
 		// Burn comparable time so usernames can't be probed by timing.
 		_ = bcrypt.CompareHashAndPassword(dummyHash(), []byte(password))
 		return nil, apperr.Unauthorized("invalid username or password")
@@ -205,6 +225,10 @@ func (s *Service) Authenticate(ctx context.Context, username, password string) (
 	}
 	if disabled {
 		return nil, apperr.Forbidden("this account has been disabled")
+	}
+	// Superusers can always use their password so they can't be locked out.
+	if !admin && !s.PasswordLoginAllowed(ctx) {
+		return nil, apperr.Forbidden("password sign-in is turned off; use one of the sign-in buttons")
 	}
 	return s.Get(ctx, id)
 }
@@ -263,13 +287,15 @@ func (s *Service) UpdateProfile(ctx context.Context, id int64, displayName strin
 	return s.Get(ctx, id)
 }
 
-// ChangePassword verifies the old password and sets a new one.
+// ChangePassword verifies the old password and sets a new one. Accounts
+// created through a sign-in provider have no password yet and can set one
+// without the old one.
 func (s *Service) ChangePassword(ctx context.Context, id int64, oldPw, newPw string) error {
 	var hash string
 	if err := s.db.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = ?`, id).Scan(&hash); err != nil {
 		return store.NotFound(err)
 	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(oldPw)) != nil {
+	if hash != "" && bcrypt.CompareHashAndPassword([]byte(hash), []byte(oldPw)) != nil {
 		return apperr.BadRequest("current password is incorrect")
 	}
 	return s.SetPassword(ctx, id, newPw)
@@ -365,8 +391,8 @@ func (s *Service) SessionUser(ctx context.Context, token string) (*User, error) 
 	if token == "" {
 		return nil, store.ErrNotFound
 	}
-	row := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.created_at
-		FROM sessions s JOIN users u ON u.id = s.user_id
+	row := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.created_at,
+		u.password_hash <> '' FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = FALSE`, hashToken(token), s.now().Unix())
 	return scanUser(row)
 }
