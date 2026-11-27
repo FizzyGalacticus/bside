@@ -74,6 +74,7 @@ func New(ctx context.Context, cfg Config, db *store.DB, acc *accounts.Service, l
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /privacy", s.privacyPage)
 
 	// Public
 	mux.HandleFunc("GET /api/config", s.api(s.getConfig, false))

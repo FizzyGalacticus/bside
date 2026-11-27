@@ -188,6 +188,7 @@ export async function settingsPage() {
             type: 'button',
             onclick: async () => { await push.disable().catch(() => {}); await api.post('/auth/logout'); await refreshMe(); go('#/login'); },
           }, 'Sign out')),
+        h('p.faint', { style: { margin: 0, fontSize: '.9rem' } }, h('a', { href: '/privacy' }, 'Privacy policy')),
       ),
     ),
   );

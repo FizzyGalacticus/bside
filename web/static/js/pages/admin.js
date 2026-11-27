@@ -166,6 +166,21 @@ async function siteTab() {
     }
   };
   [signups, passwords, ...providerChecks].forEach((c) => c.input.addEventListener('change', save));
+  const policy = h('textarea.policy-editor', { maxlength: 20000, 'aria-label': 'Privacy policy' }, settings.privacyPolicy || '');
+  const savePolicy = async (text) => {
+    try {
+      settings = await api.put('/admin/settings', {
+        signupsOpen: settings.signupsOpen,
+        passwordLogin: settings.passwordLogin,
+        disabledProviders: settings.disabledProviders,
+        privacyPolicy: text,
+      });
+      policy.value = settings.privacyPolicy;
+      toast('Privacy policy saved');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
   const title = h('input', { type: 'text', maxlength: 120 });
   const body = h('textarea', { maxlength: 1000 });
   return h('div.grid-2',
@@ -184,6 +199,21 @@ async function siteTab() {
           try { const res = await api.post('/admin/broadcast', { title: title.value, body: body.value }); toast(`Sent to ${plural(res.sent, 'user')}`); title.value = body.value = ''; } catch (e) { toast(e.message, 'error'); }
         },
       }, 'Send message'),
+    ),
+    h('div.panel.span-2',
+      h('h2', 'Privacy policy'),
+      h('p.muted', 'Shown at ', h('a', { href: '/privacy', target: '_blank', rel: 'noopener' }, `${settings.baseUrl || location.origin}/privacy`),
+        '. Sign-in providers like Google ask for this link. Leave a blank line between paragraphs, start a line with "# " for a heading or "- " for a bullet. {site} becomes this server\'s address.'),
+      policy,
+      h('div.row', { style: { marginTop: '12px' } },
+        h('button.btn.primary', { type: 'button', onclick: () => savePolicy(policy.value) }, 'Save policy'),
+        h('button.btn.ghost', {
+          type: 'button',
+          onclick: async () => {
+            if (!(await confirmDialog('Restore the default policy?', 'Your edits will be replaced with the built-in text.', 'Restore default'))) return;
+            savePolicy('');
+          },
+        }, 'Restore default')),
     ),
   );
 }

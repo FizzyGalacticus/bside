@@ -86,7 +86,8 @@ export async function authPage(mode) {
       h('p.muted', { style: { textAlign: 'center', marginTop: '18px', marginBottom: 0 } },
         isLogin ? ["Don't have an account? ", h('a', { href: '#/register' }, 'Create one')]
           : ['Already have an account? ', h('a', { href: '#/login' }, 'Log in')]),
-    ));
+    ),
+    h('p.faint.auth-foot', h('a', { href: '/privacy' }, 'Privacy policy')));
 }
 
 function finishProviderSignup(p) {

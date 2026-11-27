@@ -669,16 +669,21 @@ type siteSettings struct {
 	DisabledProviders []string           `json:"disabledProviders"`
 	Providers         []sso.ProviderInfo `json:"providers,omitempty"`
 	BaseURL           string             `json:"baseUrl,omitempty"`
+	// PrivacyPolicy is nil on saves that leave the policy unchanged.
+	PrivacyPolicy        *string `json:"privacyPolicy,omitempty"`
+	DefaultPrivacyPolicy string  `json:"defaultPrivacyPolicy,omitempty"`
 }
 
 func (s *Server) adminSettings(r *http.Request, _ *accounts.User) (any, error) {
 	ctx := r.Context()
 	return siteSettings{
-		SignupsOpen:       s.accounts.SignupsOpen(ctx),
-		PasswordLogin:     s.accounts.PasswordLoginAllowed(ctx),
-		DisabledProviders: append([]string{}, s.disabledProviders(ctx)...),
-		Providers:         providerInfos(s.providers),
-		BaseURL:           s.cfg.BaseURL,
+		SignupsOpen:          s.accounts.SignupsOpen(ctx),
+		PasswordLogin:        s.accounts.PasswordLoginAllowed(ctx),
+		DisabledProviders:    append([]string{}, s.disabledProviders(ctx)...),
+		Providers:            providerInfos(s.providers),
+		BaseURL:              s.cfg.BaseURL,
+		PrivacyPolicy:        new(s.privacyPolicy(ctx)),
+		DefaultPrivacyPolicy: defaultPrivacyPolicy,
 	}, nil
 }
 
@@ -699,6 +704,11 @@ func (s *Server) adminSaveSettings(r *http.Request, _ *accounts.User) (any, erro
 	}
 	if err := s.db.SetSetting(ctx, settingDisabledProvider, strings.Join(body.DisabledProviders, ",")); err != nil {
 		return nil, err
+	}
+	if body.PrivacyPolicy != nil {
+		if err := s.setPrivacyPolicy(ctx, *body.PrivacyPolicy); err != nil {
+			return nil, err
+		}
 	}
 	return s.adminSettings(r, nil)
 }

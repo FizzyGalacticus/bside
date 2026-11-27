@@ -80,6 +80,9 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
   and desktops. They go out when rounds open, before deadlines, when deadlines
   move, when results are in, and for invites and join requests. Hosts and the
   superuser can also send their own messages.
+- **Privacy policy** at `/privacy`, readable without signing in, for sign-in
+  providers that ask for one. It ships with a default describing what B-Side
+  stores; the superuser can rewrite it under Admin > Site.
 - **Stats** for each player: leagues, rounds, points, votes received, 1st/2nd/3rd
   place finishes in rounds and in leagues, best song, biggest fans, and a
   breakdown by league and round.
@@ -152,7 +155,10 @@ https://<your bside domain>/api/auth/oauth/<google|discord|oidc>/callback
    create a project, set up the OAuth consent screen (External, with the
    `openid`, `email` and `profile` scopes), and publish it. These basic scopes
    don't need Google's review; in "Testing" mode only listed test users can
-   sign in.
+   sign in. Publishing needs the **Branding** page filled in: app name,
+   support email, home page (`https://<your bside domain>`), privacy policy
+   link (`https://<your bside domain>/privacy`, built in), your domain under
+   authorized domains, and a developer contact email.
 2. Create an **OAuth client ID** of type *Web application* and add the
    redirect URI above.
 3. Set `BSIDE_GOOGLE_CLIENT_ID` and `BSIDE_GOOGLE_CLIENT_SECRET`.
