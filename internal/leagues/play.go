@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"hash/fnv"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -12,24 +12,36 @@ import (
 
 	"github.com/FizzyGalacticus/bside/internal/apperr"
 	"github.com/FizzyGalacticus/bside/internal/music"
+	"github.com/FizzyGalacticus/bside/internal/notify"
 	"github.com/FizzyGalacticus/bside/internal/store"
 )
 
-const submissionCols = `id, round_id, user_id, provider, provider_id, url, embed_url, title, artist,
-	artwork_url, duration_ms, note, created_at`
+const submissionCols = `id, ref, round_id, user_id, provider, provider_id, url, embed_url, title, artist,
+	artwork_url, duration_ms, note, position, created_at`
 
 func scanSubmission(row rowScanner) (*Submission, error) {
 	var s Submission
-	err := row.Scan(&s.ID, &s.RoundID, &s.UserID, &s.Provider, &s.ProviderID, &s.URL, &s.EmbedURL, &s.Title,
-		&s.Artist, &s.ArtworkURL, &s.DurationMS, &s.Note, &s.CreatedAt)
+	err := row.Scan(&s.ID, &s.Ref, &s.RoundID, &s.UserID, &s.Provider, &s.ProviderID, &s.URL, &s.EmbedURL, &s.Title,
+		&s.Artist, &s.ArtworkURL, &s.DurationMS, &s.Note, &s.Position, &s.CreatedAt)
 	if err != nil {
 		return nil, store.NotFound(err)
 	}
 	return &s, nil
 }
 
+// submissionByRef finds a submission by its public id.
+func submissionByRef(ctx context.Context, q store.Querier, ref string) (*Submission, error) {
+	sub, err := scanSubmission(q.QueryRow(ctx, `SELECT `+submissionCols+` FROM submissions WHERE ref = ?`, ref))
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, apperr.NotFound("song not found")
+	}
+	return sub, err
+}
+
+// listSubmissions returns a round's songs in playlist order: the order
+// shuffled when voting opened, falling back to the random ref.
 func listSubmissions(ctx context.Context, q store.Querier, roundID int64) ([]Submission, error) {
-	rows, err := q.Query(ctx, `SELECT `+submissionCols+` FROM submissions WHERE round_id = ? ORDER BY id`, roundID)
+	rows, err := q.Query(ctx, `SELECT `+submissionCols+` FROM submissions WHERE round_id = ? ORDER BY position, ref`, roundID)
 	if err != nil {
 		return nil, err
 	}
@@ -86,26 +98,8 @@ func (s *Service) Submit(ctx context.Context, actor Actor, roundID int64, in Sub
 	}
 	var id int64
 	err = s.db.InTx(ctx, func(tx store.Querier) error {
-		var mine int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM submissions WHERE round_id = ? AND user_id = ?`,
-			roundID, actor.ID).Scan(&mine); err != nil {
-			return err
-		}
-		if mine >= a.league.SubmissionsPerUser {
-			return apperr.Conflict("you've already used all %d of your submissions this round", a.league.SubmissionsPerUser)
-		}
-		id, err = tx.Insert(ctx, `INSERT INTO submissions (round_id, user_id, provider, provider_id, url, embed_url,
-			title, artist, artwork_url, duration_ms, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			roundID, actor.ID, track.Provider, track.ProviderID, track.URL, track.EmbedURL, track.Title, track.Artist,
-			track.ArtworkURL, track.DurationMS, in.Note, s.unix())
-		if store.IsUniqueViolation(err) {
-			return apperr.Conflict("someone already submitted that exact song this round; pick another!")
-		}
-		if err != nil {
-			return err
-		}
-		// Submitting means they're playing after all.
-		_, err = tx.Exec(ctx, `DELETE FROM round_skips WHERE round_id = ? AND user_id = ?`, roundID, actor.ID)
+		var err error
+		id, err = s.insertSubmission(ctx, tx, a.league, roundID, actor.ID, track, in.Note)
 		return err
 	})
 	if err != nil {
@@ -117,13 +111,36 @@ func (s *Service) Submit(ctx context.Context, actor Actor, roundID int64, in Sub
 	return scanSubmission(s.db.QueryRow(ctx, `SELECT `+submissionCols+` FROM submissions WHERE id = ?`, id))
 }
 
+// insertSubmission adds a song to a round, enforcing the per-player limit
+// and the no-duplicates rule, and cancels any skip by that player.
+func (s *Service) insertSubmission(ctx context.Context, tx store.Querier, l *League, roundID, userID int64, track *music.Track, note string) (int64, error) {
+	var mine int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM submissions WHERE round_id = ? AND user_id = ?`,
+		roundID, userID).Scan(&mine); err != nil {
+		return 0, err
+	}
+	if mine >= l.SubmissionsPerUser {
+		return 0, apperr.Conflict("you've already used all %d of your submissions this round", l.SubmissionsPerUser)
+	}
+	id, err := tx.Insert(ctx, `INSERT INTO submissions (ref, round_id, user_id, provider, provider_id, url, embed_url,
+		title, artist, artwork_url, duration_ms, note, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		store.RandomRef(), roundID, userID, track.Provider, track.ProviderID, track.URL, track.EmbedURL, track.Title,
+		track.Artist, track.ArtworkURL, track.DurationMS, note, 0, s.unix())
+	if store.IsUniqueViolation(err) {
+		return 0, apperr.Conflict("someone already submitted that exact song this round; pick another!")
+	}
+	if err != nil {
+		return 0, err
+	}
+	// Submitting means they're playing after all.
+	_, err = tx.Exec(ctx, `DELETE FROM round_skips WHERE round_id = ? AND user_id = ?`, roundID, userID)
+	return id, err
+}
+
 // DeleteSubmission withdraws a song. Players may withdraw their own while
 // submissions are open; hosts and the superuser may remove any (moderation).
-func (s *Service) DeleteSubmission(ctx context.Context, actor Actor, submissionID int64) error {
-	sub, err := scanSubmission(s.db.QueryRow(ctx, `SELECT `+submissionCols+` FROM submissions WHERE id = ?`, submissionID))
-	if errors.Is(err, store.ErrNotFound) {
-		return apperr.NotFound("submission not found")
-	}
+func (s *Service) DeleteSubmission(ctx context.Context, actor Actor, ref string) error {
+	sub, err := submissionByRef(ctx, s.db, ref)
 	if err != nil {
 		return err
 	}
@@ -135,86 +152,131 @@ func (s *Service) DeleteSubmission(ctx context.Context, actor Actor, submissionI
 	if !own && !isHostRole(a.role) && !actor.Admin {
 		return apperr.Forbidden("you can only withdraw your own song while submissions are open")
 	}
-	_, err = s.db.Exec(ctx, `DELETE FROM submissions WHERE id = ?`, submissionID)
+	_, err = s.db.Exec(ctx, `DELETE FROM submissions WHERE id = ?`, sub.ID)
 	return err
 }
 
-// BallotEntry assigns points to one submission.
+// BallotEntry assigns points to one submission (by its public id).
 type BallotEntry struct {
-	SubmissionID int64 `json:"submissionId"`
-	Points       int   `json:"points"`
+	SubmissionID string `json:"submissionId"`
+	Points       int    `json:"points"`
+}
+
+// voteBlock explains why a member may not vote in a round, or returns ""
+// if they may. Only players who submitted every song they were allowed to
+// can vote.
+func voteBlock(l *League, skipping bool, count int) string {
+	switch {
+	case skipping:
+		return "You sat this round out, so you can listen and comment but not vote."
+	case count == 0:
+		return "Only players who submitted a song this round can vote. You can still listen and comment."
+	case count < l.SubmissionsPerUser:
+		return fmt.Sprintf("Only players who submitted all %d songs this round can vote. You can still listen and comment.", l.SubmissionsPerUser)
+	}
+	return ""
 }
 
 func requiredPoints(l *League, eligible int) int {
 	return min(l.PointsPerVoter, l.MaxPointsPerSong*eligible)
 }
 
-// Vote replaces the actor's ballot for a round in its voting phase.
-func (s *Service) Vote(ctx context.Context, actor Actor, roundID int64, ballot []BallotEntry) error {
+// checkBallot validates a ballot from actor for a round in its voting phase
+// and converts it to internal votes. Only players who submitted every song
+// they were allowed to may vote. A complete ballot must hand out exactly the
+// required points; a draft may hand out fewer.
+func (s *Service) checkBallot(ctx context.Context, actor Actor, roundID int64, ballot []BallotEntry, complete bool) (*Round, []ballotVote, error) {
 	r, a, err := s.roundAccess(ctx, actor, roundID, false)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if !a.member() {
-		return apperr.Forbidden("only league members can vote")
+		return nil, nil, apperr.Forbidden("only league members can vote")
 	}
 	if r.Status != RoundVoting {
-		return apperr.Conflict("this round isn't open for voting")
+		return nil, nil, apperr.Conflict("this round isn't open for voting")
 	}
 	skipping, err := isSkipping(ctx, s.db, roundID, actor.ID)
 	if err != nil {
-		return err
-	}
-	if skipping {
-		return apperr.Forbidden("you sat this round out, so you can't vote in it")
+		return nil, nil, err
 	}
 	subs, err := listSubmissions(ctx, s.db, roundID)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	owner := map[int64]int64{}
-	eligible := 0
+	byRef := map[string]Submission{}
+	mine, eligible := 0, 0
 	for _, sub := range subs {
-		owner[sub.ID] = sub.UserID
-		if sub.UserID != actor.ID {
+		byRef[sub.Ref] = sub
+		if sub.UserID == actor.ID {
+			mine++
+		} else {
 			eligible++
 		}
 	}
+	if reason := voteBlock(a.league, skipping, mine); reason != "" {
+		return nil, nil, apperr.Forbidden("%s", reason)
+	}
 	total := 0
-	seen := map[int64]bool{}
+	seen := map[string]bool{}
+	var votes []ballotVote
 	for _, b := range ballot {
-		uid, ok := owner[b.SubmissionID]
+		sub, ok := byRef[b.SubmissionID]
 		switch {
 		case !ok:
-			return apperr.BadRequest("that song isn't in this round")
-		case uid == actor.ID:
-			return apperr.BadRequest("you can't vote for your own song")
+			return nil, nil, apperr.BadRequest("that song isn't in this round")
+		case sub.UserID == actor.ID:
+			return nil, nil, apperr.BadRequest("you can't vote for your own song")
 		case seen[b.SubmissionID]:
-			return apperr.BadRequest("each song can only appear once on your ballot")
+			return nil, nil, apperr.BadRequest("each song can only appear once on your ballot")
 		case b.Points < 0 || b.Points > a.league.MaxPointsPerSong:
-			return apperr.BadRequest("each song can get at most %d points", a.league.MaxPointsPerSong)
+			return nil, nil, apperr.BadRequest("each song can get at most %d points", a.league.MaxPointsPerSong)
 		}
 		seen[b.SubmissionID] = true
 		total += b.Points
+		if b.Points > 0 {
+			votes = append(votes, ballotVote{VoterID: actor.ID, SubmissionID: sub.ID, Points: b.Points})
+		}
 	}
-	if need := requiredPoints(a.league, eligible); total != need {
-		return apperr.BadRequest("you must hand out exactly %d points (you've used %d)", need, total)
+	need := requiredPoints(a.league, eligible)
+	if complete && total != need {
+		return nil, nil, apperr.BadRequest("you must hand out exactly %d points (you've used %d)", need, total)
 	}
-	now := s.unix()
-	err = s.db.InTx(ctx, func(tx store.Querier) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM votes WHERE round_id = ? AND voter_id = ?`, roundID, actor.ID); err != nil {
+	if total > need {
+		return nil, nil, apperr.BadRequest("you only have %d points to hand out", need)
+	}
+	return r, votes, nil
+}
+
+func replaceVotes(ctx context.Context, tx store.Querier, table string, roundID, voterID int64, votes []ballotVote, now int64) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE round_id = ? AND voter_id = ?`, roundID, voterID); err != nil {
+		return err
+	}
+	col := "created_at"
+	if table == "vote_drafts" {
+		col = "updated_at"
+	}
+	for _, v := range votes {
+		if _, err := tx.Exec(ctx, `INSERT INTO `+table+` (round_id, voter_id, submission_id, points, `+col+`) VALUES (?, ?, ?, ?, ?)`,
+			roundID, voterID, v.SubmissionID, v.Points, now); err != nil {
 			return err
 		}
-		for _, b := range ballot {
-			if b.Points == 0 {
-				continue
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO votes (round_id, voter_id, submission_id, points, created_at) VALUES (?, ?, ?, ?, ?)`,
-				roundID, actor.ID, b.SubmissionID, b.Points, now); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+// Vote replaces the actor's submitted ballot and clears their draft.
+func (s *Service) Vote(ctx context.Context, actor Actor, roundID int64, ballot []BallotEntry) error {
+	r, votes, err := s.checkBallot(ctx, actor, roundID, ballot, true)
+	if err != nil {
+		return err
+	}
+	err = s.db.InTx(ctx, func(tx store.Querier) error {
+		if err := replaceVotes(ctx, tx, "votes", roundID, actor.ID, votes, s.unix()); err != nil {
+			return err
 		}
-		return nil
+		_, err := tx.Exec(ctx, `DELETE FROM vote_drafts WHERE round_id = ? AND voter_id = ?`, roundID, actor.ID)
+		return err
 	})
 	if err != nil {
 		return err
@@ -225,17 +287,60 @@ func (s *Service) Vote(ctx context.Context, actor Actor, roundID int64, ballot [
 	return nil
 }
 
-// AddComment posts a comment on a submission during voting or after.
-func (s *Service) AddComment(ctx context.Context, actor Actor, submissionID int64, body, visibility string) (*Comment, error) {
-	var roundID int64
-	err := s.db.QueryRow(ctx, `SELECT round_id FROM submissions WHERE id = ?`, submissionID).Scan(&roundID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, apperr.NotFound("submission not found")
+// SaveBallotDraft auto-saves the actor's in-progress ballot. If they never
+// submit a ballot, the draft is published as-is when voting closes.
+func (s *Service) SaveBallotDraft(ctx context.Context, actor Actor, roundID int64, ballot []BallotEntry) error {
+	_, votes, err := s.checkBallot(ctx, actor, roundID, ballot, false)
+	if err != nil {
+		return err
 	}
+	return s.db.InTx(ctx, func(tx store.Querier) error {
+		return replaceVotes(ctx, tx, "vote_drafts", roundID, actor.ID, votes, s.unix())
+	})
+}
+
+// publishVoteDrafts turns the drafts of voters who never submitted a ballot
+// into their votes, as voting closes, and discards all of the round's
+// drafts. Drafts count however many points they hand out.
+func (s *Service) publishVoteDrafts(ctx context.Context, tx store.Querier, l *League, r *Round, p *progress) ([]event, error) {
+	drafts, err := countsByUser(ctx, tx, `SELECT voter_id, SUM(points) FROM vote_drafts WHERE round_id = ? GROUP BY voter_id`, r.ID)
 	if err != nil {
 		return nil, err
 	}
-	r, a, err := s.roundAccess(ctx, actor, roundID, false)
+	var published []int64
+	for uid, points := range drafts {
+		if p.voted[uid] > 0 || points <= 0 || !slices.Contains(p.voters, uid) {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO votes (round_id, voter_id, submission_id, points, created_at)
+			SELECT round_id, voter_id, submission_id, points, ? FROM vote_drafts WHERE round_id = ? AND voter_id = ?`,
+			s.unix(), r.ID, uid); err != nil {
+			return nil, err
+		}
+		p.voted[uid] = 1
+		published = append(published, uid)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM vote_drafts WHERE round_id = ?`, r.ID); err != nil {
+		return nil, err
+	}
+	if len(published) == 0 {
+		return nil, nil
+	}
+	return []event{{published, notify.Message{
+		Title: fmt.Sprintf("%s · %s: your draft votes were counted", l.Name, r.Title),
+		Body:  "You didn't submit your ballot before voting closed, so your saved draft was submitted as-is.",
+		Link:  roundLink(r.ID),
+	}}}, nil
+}
+
+// AddComment posts a comment on a submission during voting or after.
+func (s *Service) AddComment(ctx context.Context, actor Actor, ref, body, visibility string) (*Comment, error) {
+	sub, err := submissionByRef(ctx, s.db, ref)
+	if err != nil {
+		return nil, err
+	}
+	submissionID := sub.ID
+	r, a, err := s.roundAccess(ctx, actor, sub.RoundID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -292,6 +397,9 @@ type Entry struct {
 	Mine      bool      `json:"mine"`
 	Submitter *UserRef  `json:"submitter"`
 	Score     *SubScore `json:"score,omitempty"`
+	// Votes is how many players have given this song points so far; shown
+	// during voting. Who voted for what waits for the results.
+	Votes     *int      `json:"votes,omitempty"`
 	VotesFrom []VoteRef `json:"votesFrom,omitempty"`
 	Comments  []Comment `json:"comments"`
 }
@@ -317,10 +425,16 @@ type RoundView struct {
 	Members        int           `json:"members"`
 	MyBallot       []BallotEntry `json:"myBallot"`
 	RequiredPoints int           `json:"requiredPoints"`
+	CanVote        bool          `json:"canVote"`
+	VoteBlocked    string        `json:"voteBlocked,omitempty"` // why the viewer can't vote
+	Voters         int           `json:"voters"`                // players allowed to vote
 	Placements     []Placement   `json:"placements,omitempty"`
 	Skipping       bool          `json:"skipping"`
 	Skipped        []UserRef     `json:"skipped"`
 	Prompt         *HostPrompt   `json:"prompt,omitempty"`
+	MyDrafts       []Draft       `json:"myDrafts"`
+	// MyBallotDraft holds unsubmitted ballot changes, if any.
+	MyBallotDraft []BallotEntry `json:"myBallotDraft"`
 }
 
 // GetRound builds the round page for the actor, hiding identities and
@@ -360,6 +474,12 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 			v.Skipping = v.Skipping || m.ID == actor.ID
 		}
 	}
+	v.MyDrafts = []Draft{}
+	if a.member() && (r.Status == RoundUpcoming || r.Status == RoundSubmitting) {
+		if v.MyDrafts, err = listDrafts(ctx, s.db, roundID, actor.ID); err != nil {
+			return nil, err
+		}
+	}
 	canSeeActive := a.member() || actor.Admin
 	if r.Status == RoundUpcoming || (!canSeeActive && r.Status != RoundFinished) {
 		return v, nil
@@ -373,16 +493,19 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 	if err != nil {
 		return nil, err
 	}
-	submitted := map[int64]bool{}
+	counts := map[int64]int{}
+	refByID := map[int64]string{}
 	for _, sub := range subs {
+		refByID[sub.ID] = sub.Ref
 		if sub.UserID == actor.ID {
 			v.MySubmissions = append(v.MySubmissions, sub)
 		}
-		if !submitted[sub.UserID] {
-			submitted[sub.UserID] = true
+		if counts[sub.UserID] == 0 {
 			v.Submitted = append(v.Submitted, refs[sub.UserID])
 		}
+		counts[sub.UserID]++
 	}
+	sortByName(v.Submitted)
 	if r.Status == RoundSubmitting {
 		return v, nil
 	}
@@ -391,14 +514,17 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 	if err != nil {
 		return nil, err
 	}
-	voted := map[int64]bool{}
-	eligible := 0
-	for _, sub := range subs {
-		if sub.UserID != actor.ID {
-			eligible++
+	for _, n := range counts {
+		if n >= a.league.SubmissionsPerUser {
+			v.Voters++
 		}
 	}
-	v.RequiredPoints = requiredPoints(a.league, eligible)
+	if a.member() {
+		v.VoteBlocked = voteBlock(a.league, v.Skipping, counts[actor.ID])
+		v.CanVote = v.VoteBlocked == "" && r.Status == RoundVoting
+	}
+	v.RequiredPoints = requiredPoints(a.league, len(subs)-counts[actor.ID])
+	voted := map[int64]bool{}
 	for _, vt := range votes {
 		if !voted[vt.VoterID] {
 			voted[vt.VoterID] = true
@@ -412,7 +538,28 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 			v.Voted = append(v.Voted, ref)
 		}
 		if vt.VoterID == actor.ID {
-			v.MyBallot = append(v.MyBallot, BallotEntry{SubmissionID: vt.SubmissionID, Points: vt.Points})
+			v.MyBallot = append(v.MyBallot, BallotEntry{SubmissionID: refByID[vt.SubmissionID], Points: vt.Points})
+		}
+	}
+	sortByName(v.Voted)
+	v.MyBallotDraft = []BallotEntry{}
+	if v.CanVote {
+		rows, err := s.db.Query(ctx, `SELECT submission_id, points FROM vote_drafts WHERE round_id = ? AND voter_id = ?`, roundID, actor.ID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var sid int64
+			var pts int
+			if err := rows.Scan(&sid, &pts); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			v.MyBallotDraft = append(v.MyBallotDraft, BallotEntry{SubmissionID: refByID[sid], Points: pts})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -439,6 +586,7 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 		}
 	}
 
+	// subs are already in the shuffled playlist order.
 	for _, sub := range subs {
 		e := Entry{Submission: sub, Mine: sub.UserID == actor.ID, Comments: comments[sub.ID]}
 		if e.Comments == nil {
@@ -447,6 +595,15 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 		if !hidden || e.Mine {
 			ref := refs[sub.UserID]
 			e.Submitter = &ref
+		}
+		if r.Status == RoundVoting {
+			n := 0
+			for _, vt := range votes {
+				if vt.SubmissionID == sub.ID {
+					n++
+				}
+			}
+			e.Votes = &n
 		}
 		if finished {
 			sc := scores[sub.ID]
@@ -462,24 +619,16 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 	}
 	if finished {
 		sort.SliceStable(v.Entries, func(i, j int) bool { return v.Entries[i].Score.Rank < v.Entries[j].Score.Rank })
-	} else {
-		// A stable per-round shuffle so the order doesn't leak who submitted when.
-		sort.Slice(v.Entries, func(i, j int) bool {
-			return shuffleKey(roundID, v.Entries[i].ID) < shuffleKey(roundID, v.Entries[j].ID)
-		})
 	}
 	return v, nil
 }
 
-func shuffleKey(roundID, subID int64) uint64 {
-	h := fnv.New64a()
-	var buf [16]byte
-	for i := range 8 {
-		buf[i] = byte(roundID >> (8 * i))
-		buf[8+i] = byte(subID >> (8 * i))
-	}
-	_, _ = h.Write(buf[:])
-	return h.Sum64()
+// sortByName orders people alphabetically so lists never reveal who did
+// something first.
+func sortByName(users []UserRef) {
+	sort.Slice(users, func(i, j int) bool {
+		return strings.ToLower(users[i].DisplayName) < strings.ToLower(users[j].DisplayName)
+	})
 }
 
 // userRefs loads every user referenced by a round's members and submitters.

@@ -82,12 +82,23 @@ func (s *Server) me(_ *http.Request, u *accounts.User) (any, error) { return u, 
 
 func (s *Server) updateMe(r *http.Request, u *accounts.User) (any, error) {
 	var body struct {
-		DisplayName string `json:"displayName"`
+		DisplayName *string `json:"displayName"`
+		AutoSubmit  *bool   `json:"autoSubmit"`
 	}
 	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
-	return s.accounts.UpdateProfile(r.Context(), u.ID, body.DisplayName)
+	if body.DisplayName != nil {
+		if _, err := s.accounts.UpdateProfile(r.Context(), u.ID, *body.DisplayName); err != nil {
+			return nil, err
+		}
+	}
+	if body.AutoSubmit != nil {
+		if err := s.accounts.SetAutoSubmit(r.Context(), u.ID, *body.AutoSubmit); err != nil {
+			return nil, err
+		}
+	}
+	return s.accounts.Get(r.Context(), u.ID)
 }
 
 func (s *Server) changePassword(r *http.Request, u *accounts.User) (any, error) {
@@ -474,19 +485,68 @@ func (s *Server) vote(r *http.Request, u *accounts.User) (any, error) {
 	return nil, s.leagues.Vote(r.Context(), actor(u), id, body.Votes)
 }
 
-func (s *Server) deleteSubmission(r *http.Request, u *accounts.User) (any, error) {
+func (s *Server) saveBallotDraft(r *http.Request, u *accounts.User) (any, error) {
 	id, err := pathID(r, "id")
 	if err != nil {
 		return nil, err
 	}
-	return nil, s.leagues.DeleteSubmission(r.Context(), actor(u), id)
+	var body struct {
+		Votes []leagues.BallotEntry `json:"votes"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	return nil, s.leagues.SaveBallotDraft(r.Context(), actor(u), id, body.Votes)
+}
+
+func (s *Server) createDraft(r *http.Request, u *accounts.User) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in leagues.DraftInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.leagues.CreateDraft(r.Context(), actor(u), id, in)
+}
+
+func (s *Server) updateDraft(r *http.Request, u *accounts.User) (any, error) {
+	var in leagues.DraftInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.leagues.UpdateDraft(r.Context(), actor(u), r.PathValue("ref"), in)
+}
+
+func (s *Server) deleteDraft(r *http.Request, u *accounts.User) (any, error) {
+	return nil, s.leagues.DeleteDraft(r.Context(), actor(u), r.PathValue("ref"))
+}
+
+func (s *Server) submitDraft(r *http.Request, u *accounts.User) (any, error) {
+	return s.leagues.SubmitDraft(r.Context(), actor(u), r.PathValue("ref"))
+}
+
+func (s *Server) reorderDrafts(r *http.Request, u *accounts.User) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	return s.leagues.ReorderDrafts(r.Context(), actor(u), id, body.IDs)
+}
+
+func (s *Server) deleteSubmission(r *http.Request, u *accounts.User) (any, error) {
+	return nil, s.leagues.DeleteSubmission(r.Context(), actor(u), r.PathValue("id"))
 }
 
 func (s *Server) addComment(r *http.Request, u *accounts.User) (any, error) {
-	id, err := pathID(r, "id")
-	if err != nil {
-		return nil, err
-	}
+	ref := r.PathValue("id")
 	var body struct {
 		Body       string `json:"body"`
 		Visibility string `json:"visibility"`
@@ -494,7 +554,7 @@ func (s *Server) addComment(r *http.Request, u *accounts.User) (any, error) {
 	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
-	return s.leagues.AddComment(r.Context(), actor(u), id, body.Body, body.Visibility)
+	return s.leagues.AddComment(r.Context(), actor(u), ref, body.Body, body.Visibility)
 }
 
 func (s *Server) deleteComment(r *http.Request, u *accounts.User) (any, error) {

@@ -32,7 +32,7 @@ func (p *Podium) add(rank, points int) {
 
 // SongStat is one submission's result.
 type SongStat struct {
-	SubmissionID int64  `json:"submissionId"`
+	SubmissionID int64  `json:"-"`
 	Title        string `json:"title"`
 	Artist       string `json:"artist"`
 	Provider     string `json:"provider"`

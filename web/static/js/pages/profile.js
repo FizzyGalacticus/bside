@@ -1,6 +1,6 @@
 import { api } from '../api.js';
 import { state, go, refreshMe, push } from '../state.js';
-import { h, mount, toast, field, avatar, fmtDay, plural, ordinal, providerTag, userChip, empty, confirmDialog } from '../ui.js';
+import { h, mount, toast, field, check, avatar, fmtDay, plural, ordinal, providerTag, userChip, empty, confirmDialog } from '../ui.js';
 
 function podium(p, label) {
   return h('div.panel',
@@ -108,6 +108,15 @@ export async function settingsPage() {
   }
   renderPush();
 
+  const autoSubmit = check('Auto-submit my drafts when submissions close', me.autoSubmit,
+    'In every league, your top drafts go in automatically when a round\'s submissions close, but only if you have enough drafts to cover all the songs the round needs.');
+  autoSubmit.input.addEventListener('change', async () => {
+    try {
+      state.me = await api.patch('/me', { autoSubmit: autoSubmit.input.checked });
+      toast(autoSubmit.input.checked ? 'Auto-submit is on' : 'Auto-submit is off');
+    } catch (e) { toast(e.message, 'error'); autoSubmit.input.checked = !autoSubmit.input.checked; }
+  });
+
   const loginsBox = h('div');
   async function renderLogins() {
     const data = await api.get('/me/logins');
@@ -142,6 +151,7 @@ export async function settingsPage() {
             try { await api.patch('/me', { displayName: display.value }); await refreshMe(); toast('Profile saved'); } catch (err) { toast(err.message, 'error'); }
           },
         }, h('h2', 'Profile'), field('Display name', display), h('button.btn.primary', { type: 'submit' }, 'Save profile')),
+        h('div.panel', h('h2', 'Submitting songs'), autoSubmit.el),
         h('form.panel', {
           onsubmit: async (e) => {
             e.preventDefault();

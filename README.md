@@ -41,6 +41,27 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
 - **Anonymous voting**: nobody sees who submitted a song until the results are
   in (hosts can turn this off). Players can't vote for their own songs.
   Optionally, players who submit but don't vote score zero for the round.
+- **Only full participants vote**: a player can vote in a round only if they
+  submitted every song the round asks for. Everyone in the league can still
+  listen to the playlist and comment.
+- **No guessing from timing**: songs stay hidden until voting opens. At that
+  moment the playlist is shuffled with a cryptographically random order that
+  everyone shares. Songs use random IDs, submission times are never sent to
+  other players, and "who has submitted / voted" lists are alphabetical.
+- **Live vote counts**: during voting everyone sees how many votes each song
+  has. Point totals and who voted for what are revealed with the results.
+- **Drafts and auto-submit**: song picks (link, note and title/artist fixes)
+  save as private drafts while you type, even before a round opens. Drag
+  drafts to set their priority and submit any of them with one click. With
+  **auto-submit** turned on (per player, in Settings or on the round page), your
+  top drafts are submitted when submissions close, but only if they cover every
+  song the round needs; otherwise nothing is submitted and you're notified.
+  Players whose drafts are lined up count as "done" for moving on early.
+- **Ballot drafts**: points save as a private draft with every change. If a
+  voter never submits their ballot, their draft is submitted as-is when
+  voting closes, even if it doesn't use every point. A submitted ballot always
+  wins over later unsubmitted changes, and drafts don't count toward live vote
+  counts until they're published.
 - **Comments** on any song while voting is open or after the results. Each
   comment can show right away (anonymously while the round is anonymous) or
   only once the results are in.

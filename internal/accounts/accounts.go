@@ -40,6 +40,7 @@ type User struct {
 	Disabled    bool   `json:"disabled"`
 	CreatedAt   int64  `json:"createdAt"`
 	HasPassword bool   `json:"hasPassword"`
+	AutoSubmit  bool   `json:"autoSubmit"`
 }
 
 // Service implements account operations.
@@ -53,11 +54,11 @@ func NewService(db *store.DB) *Service {
 	return &Service{db: db, now: time.Now}
 }
 
-const userCols = `id, username, display_name, is_admin, disabled, created_at, password_hash <> ''`
+const userCols = `id, username, display_name, is_admin, disabled, created_at, password_hash <> '', auto_submit`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.Disabled, &u.CreatedAt, &u.HasPassword)
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.Disabled, &u.CreatedAt, &u.HasPassword, &u.AutoSubmit)
 	if err != nil {
 		return nil, store.NotFound(err)
 	}
@@ -287,6 +288,12 @@ func (s *Service) UpdateProfile(ctx context.Context, id int64, displayName strin
 	return s.Get(ctx, id)
 }
 
+// SetAutoSubmit turns automatic submission of drafts on or off.
+func (s *Service) SetAutoSubmit(ctx context.Context, id int64, on bool) error {
+	_, err := s.db.Exec(ctx, `UPDATE users SET auto_submit = ? WHERE id = ?`, on, id)
+	return err
+}
+
 // ChangePassword verifies the old password and sets a new one. Accounts
 // created through a sign-in provider have no password yet and can set one
 // without the old one.
@@ -392,7 +399,7 @@ func (s *Service) SessionUser(ctx context.Context, token string) (*User, error) 
 		return nil, store.ErrNotFound
 	}
 	row := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.created_at,
-		u.password_hash <> '' FROM sessions s JOIN users u ON u.id = s.user_id
+		u.password_hash <> '', u.auto_submit FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = FALSE`, hashToken(token), s.now().Unix())
 	return scanUser(row)
 }

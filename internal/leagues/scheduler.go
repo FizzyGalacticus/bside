@@ -144,10 +144,22 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 				}
 				events = append(events, ev)
 			}
-			_, _, rem, err := s.remind(ctx, tx, l, r, p.active, p.submitted, now)
+			done := map[int64]int{}
+			for uid, n := range p.submitted {
+				done[uid] = n
+			}
+			for _, uid := range p.autoReady {
+				done[uid] = 1 // their drafts are lined up
+			}
+			_, _, rem, err := s.remind(ctx, tx, l, r, p.active, done, now)
 			return false, false, append(events, rem...), err
 		}
-		if len(p.submitted) == 0 {
+		autoEvents, err := s.runAutoSubmit(ctx, tx, l, r, p)
+		if err != nil {
+			return false, false, nil, err
+		}
+		events = append(events, autoEvents...)
+		if sumCounts(p.submitted) == 0 {
 			if _, err := tx.Exec(ctx, `UPDATE rounds SET status = ?, submissions_due_at = ?, votes_due_at = ? WHERE id = ?`,
 				RoundFinished, now, now, r.ID); err != nil {
 				return false, false, nil, err
@@ -158,6 +170,9 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 				Link:  leagueLink(leagueID),
 			}})
 			return true, false, events, s.reschedule(ctx, tx, leagueID)
+		}
+		if err := shufflePlaylist(ctx, tx, r.ID); err != nil {
+			return false, false, nil, err
 		}
 		voteDue := now + r.VotingSecs
 		if _, err := tx.Exec(ctx, `UPDATE rounds SET status = ?, submissions_due_at = ?, votes_due_at = ? WHERE id = ?`,
@@ -188,9 +203,14 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 				}
 				events = append(events, ev)
 			}
-			_, _, rem, err := s.remind(ctx, tx, l, r, p.active, p.voted, now)
+			_, _, rem, err := s.remind(ctx, tx, l, r, p.voters, p.voted, now)
 			return false, false, append(events, rem...), err
 		}
+		draftEvents, err := s.publishVoteDrafts(ctx, tx, l, r, p)
+		if err != nil {
+			return false, false, nil, err
+		}
+		events = append(events, draftEvents...)
 		if _, err := tx.Exec(ctx, `UPDATE rounds SET status = ?, votes_due_at = ? WHERE id = ?`, RoundFinished, now, r.ID); err != nil {
 			return false, false, nil, err
 		}
@@ -327,4 +347,12 @@ func joinNames(names []string) string {
 		}
 	}
 	return out
+}
+
+func sumCounts(m map[int64]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
 }

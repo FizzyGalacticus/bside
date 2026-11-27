@@ -103,9 +103,12 @@ type Member struct {
 	JoinedAt int64  `json:"joinedAt"`
 }
 
-// Submission is a song entered into a round.
+// Submission is a song entered into a round. Clients only ever see its random
+// Ref (as "id"), never the sequential database id or when it was submitted,
+// so nothing about a song reveals who submitted it or when.
 type Submission struct {
-	ID         int64  `json:"id"`
+	ID         int64  `json:"-"`
+	Ref        string `json:"id"`
 	RoundID    int64  `json:"roundId"`
 	UserID     int64  `json:"-"`
 	Provider   string `json:"provider"`
@@ -117,13 +120,14 @@ type Submission struct {
 	ArtworkURL string `json:"artworkUrl"`
 	DurationMS int64  `json:"durationMs"`
 	Note       string `json:"note"`
-	CreatedAt  int64  `json:"createdAt"`
+	Position   int    `json:"-"`
+	CreatedAt  int64  `json:"-"`
 }
 
 // Comment is a remark on a submission.
 type Comment struct {
 	ID           int64    `json:"id"`
-	SubmissionID int64    `json:"submissionId"`
+	SubmissionID int64    `json:"-"`
 	UserID       int64    `json:"-"`
 	Author       *UserRef `json:"author"` // nil while anonymous
 	Mine         bool     `json:"mine"`

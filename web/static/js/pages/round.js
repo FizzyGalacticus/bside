@@ -6,6 +6,7 @@ import {
 } from '../ui.js';
 import { Player } from '../player.js';
 import { hostPromptBanner } from './league.js';
+import { draftsPanel } from './drafts.js';
 
 export async function roundPage(id) {
   const v = await api.get(`/rounds/${id}`);
@@ -38,6 +39,7 @@ export async function roundPage(id) {
   if (r.status === 'upcoming') {
     body = h('div.stack',
       h('div.callout', r.opensAt ? `This round opens ${fmtRelative(r.opensAt)} (${fmtDate(r.opensAt)}).` : 'This round opens after the league starts.'),
+      isMember && !v.skipping ? draftsPanel(v) : null,
       isMember ? skipControls(v) : null,
       v.skipped.length ? h('div.panel', h('h3', 'Sitting this one out'), h('div.chips', v.skipped.map(userChip))) : null,
     );
@@ -128,51 +130,6 @@ function submittingView(v) {
   const left = perUser - v.mySubmissions.length;
   const isMember = !!v.myRole;
 
-  const url = h('input', { type: 'url', placeholder: 'https://open.spotify.com/track/…', required: true, 'aria-label': 'Song link' });
-  const preview = h('div');
-  const title = h('input', { type: 'text', maxlength: 300 });
-  const artist = h('input', { type: 'text', maxlength: 300 });
-  const note = h('textarea', { maxlength: 1000, placeholder: 'Optional: why this song? (shown anonymously during voting)' });
-  const submit = h('button.btn.primary', { type: 'submit' }, 'Submit song');
-
-  const showPreview = debounce(async () => {
-    const link = url.value.trim();
-    if (!link) return mount(preview);
-    try {
-      const t = await api.post('/preview', { url: link });
-      title.placeholder = t.title;
-      artist.placeholder = t.artist || 'Unknown artist';
-      mount(preview, h('div.preview',
-        t.artworkUrl ? h('img', { src: t.artworkUrl, alt: '' }) : h('div.disc'),
-        h('div', h('div.entry-title', t.title), h('div.entry-artist', t.artist || 'Unknown artist'),
-          h('div.entry-meta', providerTag(t.provider), t.durationMs ? fmtLength(t.durationMs) : null))));
-    } catch (e) {
-      mount(preview, h('p.callout.warn', e.message));
-    }
-  }, 400);
-  url.addEventListener('input', showPreview);
-
-  const form = h('form.panel', {
-    onsubmit: async (e) => {
-      e.preventDefault();
-      submit.disabled = true;
-      try {
-        await api.post(`/rounds/${r.id}/submissions`, { url: url.value, note: note.value, title: title.value, artist: artist.value });
-        toast('Song submitted!');
-        go(`#/r/${r.id}`);
-      } catch (err) { toast(err.message, 'error'); submit.disabled = false; }
-    },
-  },
-  h('h2', left > 1 ? `Pick ${left} songs` : 'Pick your song'),
-  h('p.muted', 'Paste a song link from Spotify, Apple Music or YouTube.'),
-  field('Song link', url),
-  preview,
-  h('details', { style: { marginBottom: '14px' } }, h('summary.muted', { style: { cursor: 'pointer' } }, 'Fix the title or artist'),
-    h('div.form-grid', { style: { marginTop: '10px' } }, field('Title', title), field('Artist', artist))),
-  field('Note', note),
-  submit,
-  );
-
   const mine = v.mySubmissions.length ? h('div.panel',
     h('h2', v.mySubmissions.length === 1 ? 'Your song' : 'Your songs'),
     h('ul.list', v.mySubmissions.map((s) => h('li',
@@ -192,7 +149,8 @@ function submittingView(v) {
   const playing = v.members - v.skipped.length;
   return h('div.grid-2',
     h('div.stack',
-      isMember && left > 0 && !v.skipping ? form : null, mine,
+      mine,
+      isMember && !v.skipping && (left > 0 || v.myDrafts.length) ? draftsPanel(v) : null,
       isMember ? skipControls(v) : null,
       isMember && left <= 0 ? h('p.callout', 'You\'re all set. The playlist unlocks when submissions close.') : null),
     h('div.panel',
@@ -210,7 +168,7 @@ function playlistView(v, player) {
   const r = v.round;
   const voting = r.status === 'voting';
   const finished = r.status === 'finished';
-  const canVote = voting && !!v.myRole && !v.skipping;
+  const canVote = voting && v.canVote;
 
   // Personal play order (drag to reorder), remembered per round.
   const orderKey = `bs:order:${r.id}`;
@@ -223,12 +181,20 @@ function playlistView(v, player) {
     } catch { /* ignore */ }
   }
 
-  const ballot = new Map(v.myBallot.map((b) => [b.submissionId, b.points]));
+  const hasDraft = v.myBallotDraft?.length > 0;
+  let submitted = v.myBallot.length > 0;
+  const ballot = new Map((hasDraft ? v.myBallotDraft : v.myBallot).map((b) => [b.submissionId, b.points]));
+  const ballotStatus = h('div.ballot-status');
+  const setBallotStatus = (text) => { ballotStatus.textContent = text; };
+  setBallotStatus(hasDraft
+    ? (submitted ? 'You have changes that aren\'t submitted. Your submitted ballot counts unless you submit again.'
+      : 'Draft saved. If you don\'t submit, it\'s submitted as-is when voting closes.')
+    : (submitted ? 'Ballot submitted. You can change it until voting closes.' : 'Your points save as a draft as you go.'));
   const required = v.requiredPoints;
   const cap = v.league.maxPointsPerSong;
   const spent = () => [...ballot.values()].reduce((a, b) => a + b, 0);
   const pointsLeft = h('span.points-left');
-  const saveBtn = h('button.btn.primary', { type: 'button', onclick: saveBallot }, v.myBallot.length ? 'Update ballot' : 'Save ballot');
+  const saveBtn = h('button.btn.primary', { type: 'button', onclick: saveBallot }, submitted ? 'Update ballot' : 'Submit ballot');
   const steppers = [];
 
   function refreshBallot() {
@@ -239,12 +205,31 @@ function playlistView(v, player) {
     steppers.forEach((s) => s.update(left));
   }
 
+  const ballotVotes = () => [...ballot].map(([submissionId, points]) => ({ submissionId, points }));
+  let draftSaving = Promise.resolve();
+  const saveDraftSoon = debounce(() => {
+    draftSaving = draftSaving.then(async () => {
+      try {
+        await api.put(`/rounds/${r.id}/ballot/draft`, { votes: ballotVotes() });
+        setBallotStatus(submitted
+          ? 'Changes saved as a draft. Submit again to replace your submitted ballot.'
+          : 'Draft saved. If you don\'t submit, it\'s submitted as-is when voting closes.');
+      } catch (e) {
+        setBallotStatus('Draft not saved.');
+        toast(e.message, 'error');
+      }
+    });
+  }, 600);
+
   async function saveBallot() {
     saveBtn.disabled = true;
+    await draftSaving;
     try {
-      await api.post(`/rounds/${r.id}/ballot`, { votes: [...ballot].map(([submissionId, points]) => ({ submissionId, points })) });
-      toast('Ballot saved. You can change it until voting closes.');
+      await api.post(`/rounds/${r.id}/ballot`, { votes: ballotVotes() });
+      toast('Ballot submitted. You can change it until voting closes.');
+      submitted = true;
       saveBtn.textContent = 'Update ballot';
+      setBallotStatus('Ballot submitted. You can change it until voting closes.');
     } catch (e) { toast(e.message, 'error'); }
     refreshBallot();
   }
@@ -254,7 +239,12 @@ function playlistView(v, player) {
     const wrap = h('div.stepper');
     const minus = h('button', { type: 'button', 'aria-label': `Remove a point from ${entry.title}` }, '−');
     const plus = h('button', { type: 'button', 'aria-label': `Give a point to ${entry.title}` }, '+');
-    const set = (n) => { if (n > 0) ballot.set(entry.id, n); else ballot.delete(entry.id); refreshBallot(); };
+    const set = (n) => {
+      if (n > 0) ballot.set(entry.id, n); else ballot.delete(entry.id);
+      refreshBallot();
+      setBallotStatus('Saving draft…');
+      saveDraftSoon();
+    };
     minus.onclick = () => set((ballot.get(entry.id) || 0) - 1);
     plus.onclick = () => set((ballot.get(entry.id) || 0) + 1);
     const s = {
@@ -295,6 +285,7 @@ function playlistView(v, player) {
           h('div.entry-meta',
             providerTag(e.provider),
             e.durationMs ? h('span', fmtLength(e.durationMs)) : null,
+            typeof e.votes === 'number' ? h('span', { title: 'Who voted for what is revealed with the results' }, plural(e.votes, 'vote')) : null,
             h('a', { href: e.url, target: '_blank', rel: 'noopener', title: 'Open in the app' }, 'Open'),
             h('button.btn.ghost.sm', { type: 'button', onclick: () => comments.classList.toggle('hidden') }, icon('chat'), commentCount),
           ),
@@ -316,7 +307,7 @@ function playlistView(v, player) {
   if (!finished) {
     sortable(list, {
       onEnd: (ids) => {
-        const order = ids.map(Number);
+        const order = ids;
         localStorage.setItem(orderKey, JSON.stringify(order));
         const byId = new Map(entries.map((e) => [e.id, e]));
         entries = order.map((sid) => byId.get(sid)).filter(Boolean);
@@ -335,20 +326,22 @@ function playlistView(v, player) {
 
   const ballotBar = canVote ? h('div.ballot-bar',
     h('div', pointsLeft, h('div.muted', { style: { fontSize: '.85rem' } }, 'points left')),
-    h('div.muted', { style: { flex: '1 1 200px', fontSize: '.9rem' } },
-      `Hand out exactly ${required} points, at most ${cap} per song. You can't vote for your own.`),
+    h('div', { style: { flex: '1 1 220px', fontSize: '.9rem' } },
+      h('div.muted', `Hand out exactly ${required} points, at most ${cap} per song. You can't vote for your own.`),
+      ballotStatus),
     saveBtn,
   ) : null;
   if (canVote) refreshBallot();
 
   const voted = voting ? h('div.panel', { style: { marginTop: '16px' } },
-    h('h3', `${v.voted?.length || 0} have voted`),
+    h('h3', `${v.voted?.length || 0} of ${plural(v.voters, 'voter')} have voted`),
+    h('p.muted', { style: { fontSize: '.88rem' } }, 'Only players who submitted every song this round can vote.'),
     h('div.chips', (v.voted || []).map(userChip)),
   ) : null;
 
   return h('div.grid-2',
     h('div', placements, ballotBar,
-      voting && v.skipping ? h('p.callout', { style: { marginBottom: '14px' } }, 'You sat this round out, so you can listen and comment but not vote.') : null,
+      voting && v.myRole && !v.canVote && v.voteBlocked ? h('p.callout', { style: { marginBottom: '14px' } }, v.voteBlocked) : null,
       h('div.row.between', { style: { marginBottom: '10px' } },
         h('h2', { style: { margin: 0 } }, finished ? 'The playlist, ranked' : 'The playlist'),
         h('button.btn.sm', { type: 'button', onclick: () => player.play(0) }, icon('play'), 'Play all')),

@@ -2,8 +2,10 @@ package leagues
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
+	"math/big"
 
 	"github.com/FizzyGalacticus/bside/internal/apperr"
 	"github.com/FizzyGalacticus/bside/internal/store"
@@ -15,8 +17,10 @@ type progress struct {
 	voted        map[int64]int  // user -> songs voted for
 	skipped      map[int64]bool // users sitting the round out
 	active       []int64        // members who aren't skipping
+	voters       []int64        // players allowed to vote: submitted every song
+	autoReady    []int64        // players whose auto-submit drafts cover what's left
 	allSubmitted bool           // every active member used all their submissions
-	allVoted     bool           // every submitter has voted
+	allVoted     bool           // every allowed voter has voted
 }
 
 func loadProgress(ctx context.Context, q store.Querier, l *League, r *Round, members []int64) (*progress, error) {
@@ -35,16 +39,33 @@ func loadProgress(ctx context.Context, q store.Querier, l *League, r *Round, mem
 	for _, id := range skips {
 		p.skipped[id] = true
 	}
+	drafts := map[int64]int{}
+	if r.Status == RoundSubmitting {
+		if drafts, err = autoSubmitCounts(ctx, q, r.ID); err != nil {
+			return nil, err
+		}
+	}
 	p.allSubmitted = len(members) > 0
 	for _, m := range members {
 		if p.skipped[m] {
 			continue
 		}
 		p.active = append(p.active, m)
-		p.allSubmitted = p.allSubmitted && p.submitted[m] >= l.SubmissionsPerUser
+		missing := l.SubmissionsPerUser - p.submitted[m]
+		if missing > 0 && drafts[m] >= missing {
+			// Their drafts go in when submissions close, so they count as in.
+			p.autoReady = append(p.autoReady, m)
+			continue
+		}
+		p.allSubmitted = p.allSubmitted && missing <= 0
 	}
-	p.allVoted = len(p.submitted) > 0
-	for uid := range p.submitted {
+	for uid, n := range p.submitted {
+		if n >= l.SubmissionsPerUser {
+			p.voters = append(p.voters, uid)
+		}
+	}
+	p.allVoted = len(p.voters) > 0
+	for _, uid := range p.voters {
 		p.allVoted = p.allVoted && p.voted[uid] > 0
 	}
 	return p, nil
@@ -141,4 +162,28 @@ func (s *Service) hostPrompt(ctx context.Context, l *League, rounds []Round) (*H
 		return nil, nil
 	}
 	return prompt, nil
+}
+
+// shufflePlaylist gives a round's songs a fresh, cryptographically random
+// order when voting opens, so the order says nothing about who submitted
+// when. Everyone sees the same order.
+func shufflePlaylist(ctx context.Context, q store.Querier, roundID int64) error {
+	ids, err := queryIDs(ctx, q, `SELECT id FROM submissions WHERE round_id = ?`, roundID)
+	if err != nil {
+		return err
+	}
+	for i := len(ids) - 1; i > 0; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return err
+		}
+		j := n.Int64()
+		ids[i], ids[j] = ids[j], ids[i]
+	}
+	for pos, id := range ids {
+		if _, err := q.Exec(ctx, `UPDATE submissions SET position = ? WHERE id = ?`, pos+1, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package leagues
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/FizzyGalacticus/bside/internal/accounts"
+	"github.com/FizzyGalacticus/bside/internal/apperr"
 	"github.com/FizzyGalacticus/bside/internal/music"
 	"github.com/FizzyGalacticus/bside/internal/notify"
 	"github.com/FizzyGalacticus/bside/internal/store"
@@ -105,6 +107,9 @@ func TestApplyPush(t *testing.T) {
 type fakeResolver struct{}
 
 func (fakeResolver) Resolve(_ context.Context, raw string) (*music.Track, error) {
+	if raw == "not-a-song" {
+		return nil, apperr.BadRequest("unsupported link")
+	}
 	return &music.Track{Provider: "youtube", ProviderID: raw, URL: "https://youtu.be/" + raw, Title: "Song " + raw}, nil
 }
 
@@ -157,7 +162,7 @@ func resetDB(t *testing.T, db *store.DB) {
 		return
 	}
 	ctx := context.Background()
-	tables := []string{"round_skips", "user_identities", "push_subscriptions", "notifications", "comments", "votes", "submissions", "rounds", "invites",
+	tables := []string{"vote_drafts", "submission_drafts", "round_skips", "user_identities", "push_subscriptions", "notifications", "comments", "votes", "submissions", "rounds", "invites",
 		"join_requests", "league_members", "leagues", "settings", "sessions", "users", "schema_migrations"}
 	for _, tbl := range tables {
 		stmt := "DROP TABLE IF EXISTS " + tbl
@@ -234,10 +239,10 @@ func TestLeagueLifecycle(t *testing.T) {
 	}
 
 	// Everyone submits; early advance moves to voting.
-	subIDs := map[int64]int64{}
+	subIDs := map[int64]string{}
 	for i, a := range actors {
 		sub := must(svc.Submit(ctx, a, r1.ID, SubmitInput{URL: fmt.Sprintf("song%d", i)}))
-		subIDs[a.ID] = sub.ID
+		subIDs[a.ID] = sub.Ref
 	}
 	if _, err := svc.Submit(ctx, actors[0], r1.ID, SubmitInput{URL: "extra"}); err == nil {
 		t.Fatal("expected submission limit / phase error")
@@ -275,7 +280,7 @@ func TestLeagueLifecycle(t *testing.T) {
 	must(svc.AddComment(ctx, actors[2], subIDs[actors[1].ID], "nice", VisibleImmediately))
 	view = must(svc.GetRound(ctx, actors[1], r1.ID))
 	for _, e := range view.Entries {
-		if e.ID == subIDs[actors[1].ID] {
+		if e.Ref == subIDs[actors[1].ID] {
 			if len(e.Comments) != 1 || e.Comments[0].Author != nil {
 				t.Fatalf("expected one anonymous immediate comment, got %+v", e.Comments)
 			}
@@ -298,7 +303,7 @@ func TestLeagueLifecycle(t *testing.T) {
 		if e.Submitter.ID == actors[3].ID && (!e.Score.Penalized || e.Score.Points != 0) {
 			t.Fatalf("non-voter should be penalized: %+v", e.Score)
 		}
-		if e.ID == subIDs[actors[1].ID] && (len(e.Comments) != 2 || e.Comments[0].Author == nil) {
+		if e.Ref == subIDs[actors[1].ID] && (len(e.Comments) != 2 || e.Comments[0].Author == nil) {
 			t.Fatalf("all comments with authors should show at results: %+v", e.Comments)
 		}
 	}
@@ -387,13 +392,13 @@ func TestSkipAndHostPrompts(t *testing.T) {
 	}
 	must(svc.Advance(ctx, host, r1.ID))
 
-	other := func(a Actor) int64 {
+	other := func(a Actor) string {
 		for _, e := range must(svc.GetRound(ctx, a, r1.ID)).Entries {
 			if !e.Mine {
-				return e.ID
+				return e.Ref
 			}
 		}
-		return 0
+		return ""
 	}
 	for _, a := range actors[:2] {
 		if err := svc.Vote(ctx, a, r1.ID, []BallotEntry{{SubmissionID: other(a), Points: 5}}); err != nil {
@@ -426,5 +431,303 @@ func TestSkipAndHostPrompts(t *testing.T) {
 	}
 	if err := svc.SetSkip(ctx, actors[2], r2.ID, true); err == nil {
 		t.Fatal("skipping with a song submitted should fail")
+	}
+}
+
+func TestOnlyFullParticipantsVote(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	accts := accounts.NewService(db)
+	svc := NewService(db, fakeResolver{}, &recorder{msgs: map[int64][]string{}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var actors []Actor
+	for i := range 4 {
+		u := must(accts.Create(ctx, fmt.Sprintf("fp%d", i), "", "password123", false))
+		actors = append(actors, Actor{ID: u.ID})
+	}
+	full1, full2, partial, none := actors[0], actors[1], actors[2], actors[3]
+	l := must(svc.Create(ctx, full1, LeagueInput{Name: new("Two each"), NumRounds: 1, SubmissionsPerUser: new(2),
+		PointsPerVoter: new(4), MaxPointsPerSong: new(2)}))
+	for _, a := range actors[1:] {
+		must(svc.Invite(ctx, full1, l.ID, a.ID))
+		must(svc.AcceptInvite(ctx, a, must(svc.MyInvites(ctx, a))[0].ID))
+	}
+	must(svc.Start(ctx, full1, l.ID, nil))
+	r := must(listRounds(ctx, db, l.ID))[0]
+	must(svc.Submit(ctx, full1, r.ID, SubmitInput{URL: "a1"}))
+	must(svc.Submit(ctx, full1, r.ID, SubmitInput{URL: "a2"}))
+	must(svc.Submit(ctx, full2, r.ID, SubmitInput{URL: "b1"}))
+	must(svc.Submit(ctx, full2, r.ID, SubmitInput{URL: "b2"}))
+	must(svc.Submit(ctx, partial, r.ID, SubmitInput{URL: "c1"}))
+	must(svc.Advance(ctx, full1, r.ID)) // close submissions; "none" never submitted
+
+	// Everyone can listen; the order is a shuffled playlist, identical for all.
+	views := map[int64]*RoundView{}
+	for _, a := range actors {
+		views[a.ID] = must(svc.GetRound(ctx, a, r.ID))
+		if len(views[a.ID].Entries) != 5 {
+			t.Fatalf("every member should see all 5 songs, got %d", len(views[a.ID].Entries))
+		}
+	}
+	for i, e := range views[none.ID].Entries {
+		if e.Ref != views[full1.ID].Entries[i].Ref || e.Position == 0 {
+			t.Fatal("playlist order should be shuffled once and the same for everyone")
+		}
+	}
+	// Nothing in the JSON reveals sequence or timing.
+	js := string(must(json.Marshal(views[none.ID].Entries)))
+	if strings.Contains(js, "createdAt") || strings.Contains(js, `"position"`) {
+		t.Fatalf("entries leak timing: %s", js)
+	}
+
+	// Only players who submitted every song may vote.
+	if !views[full1.ID].CanVote || views[partial.ID].CanVote || views[none.ID].CanVote {
+		t.Fatal("only full participants should be allowed to vote")
+	}
+	if views[partial.ID].VoteBlocked == "" || views[none.ID].VoteBlocked == "" {
+		t.Fatal("blocked voters should be told why")
+	}
+	if views[full1.ID].Voters != 2 {
+		t.Fatalf("expected 2 eligible voters, got %d", views[full1.ID].Voters)
+	}
+	ballotFor := func(a Actor) []BallotEntry {
+		var out []BallotEntry
+		left := 4
+		for _, e := range views[a.ID].Entries {
+			if !e.Mine && left > 0 {
+				out = append(out, BallotEntry{SubmissionID: e.Ref, Points: 2})
+				left -= 2
+			}
+		}
+		return out
+	}
+	for _, a := range []Actor{partial, none} {
+		if err := svc.Vote(ctx, a, r.ID, ballotFor(a)); err == nil {
+			t.Fatal("players who didn't submit every song must not vote")
+		}
+	}
+	if err := svc.Vote(ctx, full1, r.ID, ballotFor(full1)); err != nil {
+		t.Fatal(err)
+	}
+
+	// During voting: live vote counts, but not who voted for what.
+	mid := must(svc.GetRound(ctx, none, r.ID))
+	total := 0
+	for _, e := range mid.Entries {
+		if e.Votes == nil || len(e.VotesFrom) != 0 {
+			t.Fatalf("voting view should show counts only: %+v", e)
+		}
+		total += *e.Votes
+	}
+	if total != 2 {
+		t.Fatalf("expected 2 votes counted so far, got %d", total)
+	}
+
+	// The second full participant voting completes the round early.
+	if err := svc.Vote(ctx, full2, r.ID, ballotFor(full2)); err != nil {
+		t.Fatal(err)
+	}
+	done := must(svc.GetRound(ctx, none, r.ID))
+	if done.Round.Status != RoundFinished {
+		t.Fatalf("round should finish once every eligible voter voted, got %s", done.Round.Status)
+	}
+	withVoters := 0
+	for _, e := range done.Entries {
+		if len(e.VotesFrom) > 0 {
+			withVoters++
+		}
+	}
+	if withVoters == 0 {
+		t.Fatal("results should show who voted for what")
+	}
+}
+
+func TestDraftsAndAutoSubmit(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	accts := accounts.NewService(db)
+	rec := &recorder{msgs: map[int64][]string{}}
+	svc := NewService(db, fakeResolver{}, rec, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var actors []Actor
+	for i := range 3 {
+		u := must(accts.Create(ctx, fmt.Sprintf("drafter%d", i), "", "password123", false))
+		actors = append(actors, Actor{ID: u.ID})
+	}
+	alice, bob, cara := actors[0], actors[1], actors[2]
+	l := must(svc.Create(ctx, alice, LeagueInput{Name: new("Drafty"), NumRounds: 1, SubmissionsPerUser: new(2),
+		PointsPerVoter: new(4), MaxPointsPerSong: new(2)}))
+	for _, a := range actors[1:] {
+		must(svc.Invite(ctx, alice, l.ID, a.ID))
+		must(svc.AcceptInvite(ctx, a, must(svc.MyInvites(ctx, a))[0].ID))
+	}
+	r := must(listRounds(ctx, db, l.ID))[0]
+
+	// Drafts work before the round opens, but can't be submitted yet.
+	d1 := must(svc.CreateDraft(ctx, alice, r.ID, DraftInput{URL: new("a1"), Note: new("opener")}))
+	if !d1.Complete() {
+		t.Fatal("a resolvable link should make a complete draft")
+	}
+	if _, err := svc.SubmitDraft(ctx, alice, d1.Ref); err == nil {
+		t.Fatal("drafts can't be submitted before the round opens")
+	}
+	bad := must(svc.CreateDraft(ctx, alice, r.ID, DraftInput{URL: new("not-a-song")}))
+	if bad.Complete() || bad.Problem == "" {
+		t.Fatalf("an unresolvable link should be saved with a problem: %+v", bad)
+	}
+	d2 := must(svc.UpdateDraft(ctx, alice, bad.Ref, DraftInput{URL: new("a2")}))
+	if !d2.Complete() || d2.Problem != "" {
+		t.Fatal("fixing the link should complete the draft")
+	}
+	ordered := must(svc.ReorderDrafts(ctx, alice, r.ID, []string{d2.Ref, d1.Ref}))
+	if ordered[0].Ref != d2.Ref {
+		t.Fatal("reorder should put the second draft first")
+	}
+
+	must(svc.Start(ctx, alice, l.ID, nil))
+	if err := accts.SetAutoSubmit(ctx, alice.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := accts.SetAutoSubmit(ctx, cara.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	// Cara's second draft is the same song Bob is about to submit.
+	must(svc.CreateDraft(ctx, cara, r.ID, DraftInput{URL: new("c1")}))
+	must(svc.CreateDraft(ctx, cara, r.ID, DraftInput{URL: new("b1")}))
+
+	// Drafts are private.
+	if len(must(svc.GetRound(ctx, bob, r.ID)).MyDrafts) != 0 {
+		t.Fatal("other players must not see someone's drafts")
+	}
+	if len(must(svc.GetRound(ctx, alice, r.ID)).MyDrafts) != 2 {
+		t.Fatal("alice should see her drafts")
+	}
+
+	// Bob submits both songs. Alice and Cara have enough drafts, so everyone
+	// counts as in and the round moves to voting, auto-submitting drafts.
+	must(svc.Submit(ctx, bob, r.ID, SubmitInput{URL: "b1"}))
+	must(svc.Submit(ctx, bob, r.ID, SubmitInput{URL: "b2"}))
+	v := must(svc.GetRound(ctx, alice, r.ID))
+	if v.Round.Status != RoundVoting {
+		t.Fatalf("round should move to voting, got %s", v.Round.Status)
+	}
+	counts := map[string]int{}
+	for _, e := range must(svc.GetRound(ctx, bob, r.ID)).Entries {
+		counts[e.Title]++
+	}
+	if counts["Song a1"] != 1 || counts["Song a2"] != 1 || counts["Song c1"] != 0 {
+		t.Fatalf("alice's drafts should be in and cara's (clashing) should not: %v", counts)
+	}
+	if !v.CanVote {
+		t.Fatal("alice's auto-submitted songs make her a full participant")
+	}
+	cv := must(svc.GetRound(ctx, cara, r.ID))
+	if cv.CanVote {
+		t.Fatal("cara's auto-submit failed, so she can't vote")
+	}
+	if !slices.ContainsFunc(rec.msgs[cara.ID], func(m string) bool { return strings.Contains(m, "didn't go through") }) {
+		t.Fatalf("cara should be told auto-submit failed: %v", rec.msgs[cara.ID])
+	}
+	if !slices.ContainsFunc(rec.msgs[alice.ID], func(m string) bool { return strings.Contains(m, "drafts were submitted") }) {
+		t.Fatalf("alice should be told her drafts went in: %v", rec.msgs[alice.ID])
+	}
+}
+
+func TestBallotDrafts(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	accts := accounts.NewService(db)
+	rec := &recorder{msgs: map[int64][]string{}}
+	svc := NewService(db, fakeResolver{}, rec, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	clk := &clock{t: time.Unix(1_700_000_000, 0)}
+	svc.now = clk.now
+
+	var actors []Actor
+	for i := range 3 {
+		u := must(accts.Create(ctx, fmt.Sprintf("balloter%d", i), "", "password123", false))
+		actors = append(actors, Actor{ID: u.ID})
+	}
+	sure, drafter, idle := actors[0], actors[1], actors[2]
+	l := must(svc.Create(ctx, sure, LeagueInput{Name: new("Ballots"), NumRounds: 1, PointsPerVoter: new(4), MaxPointsPerSong: new(3),
+		SubmissionSecs: new(int64(86400)), VotingSecs: new(int64(86400))}))
+	for _, a := range actors[1:] {
+		must(svc.Invite(ctx, sure, l.ID, a.ID))
+		must(svc.AcceptInvite(ctx, a, must(svc.MyInvites(ctx, a))[0].ID))
+	}
+	must(svc.Start(ctx, sure, l.ID, nil))
+	r := must(listRounds(ctx, db, l.ID))[0]
+	for i, a := range actors {
+		must(svc.Submit(ctx, a, r.ID, SubmitInput{URL: fmt.Sprintf("s%d", i)}))
+	}
+	others := func(a Actor) []string {
+		var out []string
+		for _, e := range must(svc.GetRound(ctx, a, r.ID)).Entries {
+			if !e.Mine {
+				out = append(out, e.Ref)
+			}
+		}
+		return out
+	}
+
+	// A draft may be partial but can't go over the budget.
+	o := others(drafter)
+	if err := svc.SaveBallotDraft(ctx, drafter, r.ID, []BallotEntry{{o[0], 3}, {o[1], 3}}); err == nil {
+		t.Fatal("drafts must not exceed the points budget")
+	}
+	if err := svc.SaveBallotDraft(ctx, drafter, r.ID, []BallotEntry{{o[0], 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if d := must(svc.GetRound(ctx, drafter, r.ID)).MyBallotDraft; len(d) != 1 || d[0].Points != 2 {
+		t.Fatalf("the drafter should get their draft back, got %+v", d)
+	}
+	if len(must(svc.GetRound(ctx, sure, r.ID)).MyBallotDraft) != 0 {
+		t.Fatal("drafts are private")
+	}
+	for _, e := range must(svc.GetRound(ctx, sure, r.ID)).Entries {
+		if *e.Votes != 0 {
+			t.Fatal("draft votes must not show in the live counts")
+		}
+	}
+
+	// Submitting a ballot clears that player's draft.
+	so := others(sure)
+	if err := svc.SaveBallotDraft(ctx, sure, r.ID, []BallotEntry{{so[0], 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Vote(ctx, sure, r.ID, []BallotEntry{{so[0], 2}, {so[1], 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(must(svc.GetRound(ctx, sure, r.ID)).MyBallotDraft) != 0 {
+		t.Fatal("submitting should clear the draft")
+	}
+
+	// Voting closes: the drafter's partial draft is published as-is.
+	clk.add(2 * 86400 * time.Second)
+	if err := svc.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v := must(svc.GetRound(ctx, drafter, r.ID))
+	if v.Round.Status != RoundFinished {
+		t.Fatalf("round should be finished, got %s", v.Round.Status)
+	}
+	draftedFor := false
+	for _, e := range v.Entries {
+		for _, vf := range e.VotesFrom {
+			if vf.User.ID == drafter.ID && vf.Points == 2 {
+				draftedFor = true
+			}
+		}
+		if e.Submitter.ID == drafter.ID && e.Score.Penalized {
+			t.Fatal("a published draft counts as voting")
+		}
+		if e.Submitter.ID == idle.ID && !e.Score.Penalized {
+			t.Fatal("the player with no ballot or draft didn't vote")
+		}
+	}
+	if !draftedFor {
+		t.Fatal("the drafter's 2 points should have been published")
+	}
+	if !slices.ContainsFunc(rec.msgs[drafter.ID], func(m string) bool { return strings.Contains(m, "draft votes were counted") }) {
+		t.Fatalf("the drafter should be told: %v", rec.msgs[drafter.ID])
 	}
 }

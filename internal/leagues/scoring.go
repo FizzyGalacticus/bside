@@ -20,7 +20,7 @@ type subRef struct {
 
 // SubScore is the outcome for one submission in a finished round.
 type SubScore struct {
-	SubmissionID int64 `json:"submissionId"`
+	SubmissionID int64 `json:"-"`
 	UserID       int64 `json:"-"`
 	RawPoints    int   `json:"rawPoints"`
 	Points       int   `json:"points"`

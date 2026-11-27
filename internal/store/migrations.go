@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base32"
 	"fmt"
 	"strings"
 	"time"
@@ -15,10 +17,18 @@ import (
 //	{{TEXT}} unbounded text column type
 //	{{OPTS}} trailing CREATE TABLE options (charset/engine on MySQL)
 //
+// A migration may also have a Go step that runs after its statements, in the
+// same transaction, for data changes SQL can't express portably.
+//
 // Never edit a migration that has shipped; append a new one instead.
-var migrations = [][]string{
+type migration struct {
+	stmts []string
+	after func(ctx context.Context, db *DB, tx Querier) error
+}
+
+var migrations = []migration{
 	// 1: initial schema
-	{
+	{stmts: []string{
 		`CREATE TABLE users (
 			id {{ID}},
 			username VARCHAR(64) NOT NULL,
@@ -178,9 +188,9 @@ var migrations = [][]string{
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_push_user ON push_subscriptions(user_id)`,
-	},
+	}},
 	// 2: sign-in provider logins, round skips, host "everyone's in" notices
-	{
+	{stmts: []string{
 		`CREATE TABLE user_identities (
 			id {{ID}},
 			user_id BIGINT NOT NULL,
@@ -206,7 +216,90 @@ var migrations = [][]string{
 		// hosts are told once when everyone is in, if early advance is off
 		`ALTER TABLE rounds ADD COLUMN ready_sub_notified BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE rounds ADD COLUMN ready_vote_notified BOOLEAN NOT NULL DEFAULT FALSE`,
+	}},
+	// 3: random public song ids and a shuffled playlist position (so neither
+	// ids nor order reveal who submitted when), song drafts and auto-submit,
+	// and ballot drafts
+	{
+		stmts: []string{
+			`ALTER TABLE submissions ADD COLUMN ref VARCHAR(32) NOT NULL DEFAULT ''`,
+			`ALTER TABLE submissions ADD COLUMN position INTEGER NOT NULL DEFAULT 0`,
+			// private, auto-saved song drafts, optionally auto-submitted
+			`CREATE TABLE submission_drafts (
+				id {{ID}},
+				ref VARCHAR(32) NOT NULL,
+				round_id BIGINT NOT NULL,
+				user_id BIGINT NOT NULL,
+				input_url {{TEXT}} NOT NULL,
+				note {{TEXT}} NOT NULL,
+				title_override {{TEXT}} NOT NULL,
+				artist_override {{TEXT}} NOT NULL,
+				provider VARCHAR(32) NOT NULL,
+				provider_id VARCHAR(255) NOT NULL,
+				url {{TEXT}} NOT NULL,
+				embed_url {{TEXT}} NOT NULL,
+				title {{TEXT}} NOT NULL,
+				artist {{TEXT}} NOT NULL,
+				artwork_url {{TEXT}} NOT NULL,
+				duration_ms BIGINT NOT NULL DEFAULT 0,
+				problem {{TEXT}} NOT NULL,
+				position INTEGER NOT NULL,
+				created_at BIGINT NOT NULL,
+				updated_at BIGINT NOT NULL,
+				UNIQUE (ref),
+				FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
+				FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+			){{OPTS}}`,
+			`CREATE INDEX idx_drafts_round_user ON submission_drafts(round_id, user_id)`,
+			`ALTER TABLE users ADD COLUMN auto_submit BOOLEAN NOT NULL DEFAULT FALSE`,
+			// auto-saved, unsubmitted ballots; published as-is when voting closes
+			`CREATE TABLE vote_drafts (
+				round_id BIGINT NOT NULL,
+				voter_id BIGINT NOT NULL,
+				submission_id BIGINT NOT NULL,
+				points INTEGER NOT NULL,
+				updated_at BIGINT NOT NULL,
+				PRIMARY KEY (voter_id, submission_id),
+				FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
+				FOREIGN KEY (voter_id) REFERENCES users(id) ON DELETE CASCADE,
+				FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE
+			){{OPTS}}`,
+			`CREATE INDEX idx_vote_drafts_round ON vote_drafts(round_id)`,
+		},
+		after: func(ctx context.Context, db *DB, tx Querier) error {
+			rows, err := tx.Query(ctx, `SELECT id FROM submissions WHERE ref = ''`)
+			if err != nil {
+				return err
+			}
+			var ids []int64
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return err
+				}
+				ids = append(ids, id)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if _, err := tx.Exec(ctx, `UPDATE submissions SET ref = ? WHERE id = ?`, RandomRef(), id); err != nil {
+					return err
+				}
+			}
+			_, err = tx.Exec(ctx, `CREATE UNIQUE INDEX idx_submissions_ref ON submissions(ref)`)
+			return err
+		},
 	},
+}
+
+// RandomRef returns an unguessable public identifier (80 random bits).
+func RandomRef() string {
+	b := make([]byte, 10)
+	_, _ = rand.Read(b)
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
 }
 
 func (db *DB) expand(stmt string) string {
@@ -225,6 +318,11 @@ func (db *DB) expand(stmt string) string {
 
 // Migrate brings the schema up to date.
 func (db *DB) Migrate(ctx context.Context) error {
+	return db.migrateTo(ctx, len(migrations))
+}
+
+// migrateTo applies migrations up to and including version target.
+func (db *DB) migrateTo(ctx context.Context, target int) error {
 	if _, err := db.Exec(ctx, db.expand(`CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INTEGER NOT NULL PRIMARY KEY,
 		applied_at BIGINT NOT NULL
@@ -235,12 +333,17 @@ func (db *DB) Migrate(ctx context.Context) error {
 	if err := db.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
-	for i := current; i < len(migrations); i++ {
+	for i := current; i < target; i++ {
 		version := i + 1
 		err := db.InTx(ctx, func(tx Querier) error {
-			for _, stmt := range migrations[i] {
+			for _, stmt := range migrations[i].stmts {
 				if _, err := tx.Exec(ctx, db.expand(stmt)); err != nil {
 					return fmt.Errorf("%w\n%s", err, stmt)
+				}
+			}
+			if migrations[i].after != nil {
+				if err := migrations[i].after(ctx, db, tx); err != nil {
+					return err
 				}
 			}
 			_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, time.Now().Unix())
