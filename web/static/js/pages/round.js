@@ -47,6 +47,8 @@ export async function roundPage(id) {
     body = isMember || state.me.isAdmin ? submittingView(v) : h('div.callout', 'Songs are being picked. Join the league to play along.');
   } else if (!isMember && !state.me.isAdmin && r.status === 'voting') {
     body = h('div.callout', 'Members are listening and voting. Results will appear here when voting closes.');
+  } else if (v.visitor && r.status === 'finished' && !v.league.publicResults) {
+    body = h('div.callout', 'The hosts only share round results with players in this league.');
   } else {
     player = new Player();
     body = playlistView(v, player);

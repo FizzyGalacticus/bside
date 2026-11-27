@@ -401,8 +401,8 @@ table.table { width: 100%; border-collapse: collapse; }
 .callout.prompt > div { flex: 1 1 260px; }
 
 .draft-list { list-style: none; padding: 0; margin: 0 0 6px; display: grid; gap: 12px; }
-.draft { display: grid; grid-template-columns: 24px 1fr; gap: 10px; padding: 14px; border-radius: var(--r); background: var(--ink); border: 1px solid var(--line); }
-.draft .drag-handle { margin-top: 30px; }
+.draft-card { display: grid; grid-template-columns: 24px 1fr; gap: 10px; padding: 14px; border-radius: var(--r); background: var(--ink); border: 1px solid var(--line); }
+.draft-card .drag-handle { margin-top: 30px; }
 .draft-body { min-width: 0; }
 .draft-body label.field { margin-bottom: 12px; }
 .draft-status { color: var(--faint); }
@@ -439,8 +439,13 @@ table.table { width: 100%; border-collapse: collapse; }
 
 dialog.modal {
   border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--sleeve); color: var(--paper);
-  padding: 24px; width: min(480px, calc(100vw - 32px));
+  padding: 24px; width: min(560px, calc(100vw - 32px));
 }
+.picker-scroll { max-height: 50vh; overflow-y: auto; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.chip.on { background: var(--label); color: var(--label-ink); }
+button.chip { border: 0; cursor: pointer; font: inherit; }
+.visibility-opts { margin: -4px 0 14px 27px; padding-left: 14px; border-left: 2px solid var(--line); }
+.visibility-opts h4 { margin: 4px 0 8px; font-size: .95rem; }
 dialog.modal::backdrop { background: rgba(8, 5, 12, .7); }
 dialog.modal h2 { margin-top: 0; }
 dialog.modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

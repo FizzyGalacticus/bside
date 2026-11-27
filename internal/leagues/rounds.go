@@ -160,6 +160,16 @@ func (s *Service) roundAccess(ctx context.Context, actor Actor, roundID int64, h
 
 // AddRound appends a round to a league.
 func (s *Service) AddRound(ctx context.Context, actor Actor, leagueID int64, in RoundInput) (*Round, error) {
+	rounds, err := s.AddRounds(ctx, actor, leagueID, []RoundInput{in})
+	if err != nil {
+		return nil, err
+	}
+	return &rounds[0], nil
+}
+
+// AddRounds appends several rounds to a league, in order, and returns the
+// new rounds. Durations default to the league's windows.
+func (s *Service) AddRounds(ctx context.Context, actor Actor, leagueID int64, ins []RoundInput) ([]Round, error) {
 	a, err := s.hostAccess(ctx, actor, leagueID)
 	if err != nil {
 		return nil, err
@@ -167,18 +177,25 @@ func (s *Service) AddRound(ctx context.Context, actor Actor, leagueID int64, in 
 	if a.league.Status == LeagueFinished {
 		return nil, apperr.Conflict("this league has finished")
 	}
-	var id int64
+	if len(ins) == 0 {
+		return nil, apperr.BadRequest("pick at least one round")
+	}
+	var ids []int64
 	s.schedMu.Lock()
 	err = s.db.InTx(ctx, func(tx store.Querier) error {
 		var count int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM rounds WHERE league_id = ?`, leagueID).Scan(&count); err != nil {
 			return err
 		}
-		if count >= maxRounds {
+		if count+len(ins) > maxRounds {
 			return apperr.BadRequest("a league can have at most %d rounds", maxRounds)
 		}
-		if id, err = insertRound(ctx, tx, a.league, count+1, in, s.unix()); err != nil {
-			return err
+		for i, in := range ins {
+			id, err := insertRound(ctx, tx, a.league, count+i+1, in, s.unix())
+			if err != nil {
+				return err
+			}
+			ids = append(ids, id)
 		}
 		return s.reschedule(ctx, tx, leagueID)
 	})
@@ -189,7 +206,35 @@ func (s *Service) AddRound(ctx context.Context, actor Actor, leagueID int64, in 
 	if err := s.AdvanceLeague(ctx, leagueID); err != nil {
 		return nil, err
 	}
-	return getRound(ctx, s.db, id)
+	out := make([]Round, 0, len(ids))
+	for _, id := range ids {
+		r, err := getRound(ctx, s.db, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, nil
+}
+
+// CopyRounds copies the themes of rounds from leagues the actor can see into
+// a league they host. The copies use the target league's windows.
+func (s *Service) CopyRounds(ctx context.Context, actor Actor, leagueID int64, roundIDs []int64) ([]Round, error) {
+	if len(roundIDs) > maxRounds {
+		return nil, apperr.BadRequest("that's too many rounds to copy at once")
+	}
+	var ins []RoundInput
+	for _, id := range roundIDs {
+		src, err := getRound(ctx, s.db, id)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.viewable(ctx, actor, src.LeagueID); err != nil {
+			return nil, apperr.NotFound("round not found")
+		}
+		ins = append(ins, RoundInput{Title: new(src.Title), Description: new(src.Description)})
+	}
+	return s.AddRounds(ctx, actor, leagueID, ins)
 }
 
 // UpdateRound edits a round. Phase lengths can only change before it opens;

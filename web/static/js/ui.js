@@ -74,10 +74,12 @@ export function toast(message, kind = 'info') {
   setTimeout(() => el.remove(), kind === 'error' ? 6000 : 3500);
 }
 
-export function modal(title, body, actions) {
+/** Shows a dialog. onReady(close) lets the body close it with a value. */
+export function modal(title, body, actions, onReady) {
   return new Promise((resolve) => {
     const dlg = h('dialog.modal');
     const close = (v) => { dlg.close(); dlg.remove(); resolve(v); };
+    onReady?.(close);
     const buttons = actions.map((a) => h('button.btn', {
       type: 'button', class: a.kind || '', onclick: async () => {
         if (a.handler) {

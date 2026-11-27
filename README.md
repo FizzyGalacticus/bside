@@ -35,6 +35,17 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
   before submissions close.
 - **Public leagues** show up in a searchable Discover page, and players can ask
   to join. Hosts invite people by searching for their username or name.
+  Hosts can stop taking join requests (the league stays public and invites
+  still work) and choose what visitors can see: the players list, standings,
+  results and playlists of finished rounds, and comments on songs (hidden by
+  default).
+- **Round ideas and copying**: hosts can browse a built-in library of round
+  themes, or copy rounds from any league they can see, when creating a league
+  or later from its Rounds tab. Copied rounds use the new league's windows.
+- **No limits** on how many leagues someone can join or host.
+- **Private players**: anyone can hide themselves from player search in
+  Settings. Hosts can still invite them by exact username, and they get the
+  invite notification as usual.
 - **A single player** plays Spotify, YouTube and Apple Music songs in order.
   Spotify and YouTube automatically move on to the next song. Listeners can
   drag songs to change their own play order.
@@ -272,6 +283,7 @@ cmd/bside        entry point and CLI subcommands
 internal/store      DB connection, dialect handling, migrations
 internal/accounts   users, passwords (bcrypt), sessions, linked sign-ins
 internal/sso        Google / Discord / OpenID Connect sign-in
+internal/ideas      built-in library of round themes
 internal/leagues    leagues, rounds, scheduling, voting, scoring, stats
 internal/music      Spotify / YouTube / Apple Music link parsing and metadata
 internal/notify     in-app notifications and push fan-out

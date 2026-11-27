@@ -1,11 +1,13 @@
 import { api } from '../api.js';
 import { go } from '../state.js';
 import { h, field, check, durationInput, sortable, icon, toast } from '../ui.js';
+import { pickIdeas, pickRoundsFromLeague } from './pickers.js';
 
 const DEFAULTS = {
   name: '', description: '', isPublic: false, indefinite: false, submissionsPerUser: 1, pointsPerVoter: 10,
   maxPointsPerSong: 5, submissionSecs: 3 * 86400, votingSecs: 2 * 86400, gapSecs: 0,
   anonymous: true, penalizeNoVote: true, earlyAdvance: true,
+  acceptingRequests: true, publicMembers: true, publicStandings: true, publicResults: true, publicComments: false,
 };
 
 /** League rules form, shared by "new league" and the league settings tab. */
@@ -19,7 +21,21 @@ export function leagueSettingsForm(league = DEFAULTS, { isNew = false } = {}) {
   const sub = durationInput(league.submissionSecs);
   const vote = durationInput(league.votingSecs);
   const gap = durationInput(league.gapSecs, { allowZero: true });
-  const pub = check('Public league', league.isPublic, 'Anyone can find it in Discover and ask to join.');
+  const pub = check('Public league', league.isPublic, 'Anyone can find it in Discover and look around.');
+  const accepting = check('Accept requests to join', league.acceptingRequests,
+    'When off, the league still shows up in Discover, but people can only join if a host invites them.');
+  const showMembers = check('The players list', league.publicMembers);
+  const showStandings = check('Standings', league.publicStandings);
+  const showResults = check('Results and playlists of finished rounds', league.publicResults,
+    'Also controls whether this league shows up on players\' profile pages for visitors.');
+  const showComments = check('Comments on songs', league.publicComments);
+  const visibility = h('div.visibility-opts',
+    accepting.el,
+    h('h4', 'People who aren\'t in the league can see'),
+    showMembers.el, showStandings.el, showResults.el, showComments.el);
+  const syncVisibility = () => visibility.classList.toggle('hidden', !pub.input.checked);
+  pub.input.addEventListener('change', syncVisibility);
+  syncVisibility();
   const indefinite = check('Keep it going indefinitely', league.indefinite, 'No final round: hosts add rounds as they go, and end the league whenever they like.');
   const anon = check('Hide who submitted what until results', league.anonymous, 'Names on songs and on "show now" comments appear once voting closes.');
   const penalize = check("Zero out points for players who don't vote", league.penalizeNoVote, 'Their song still shows its votes, but they score nothing for the round.');
@@ -35,7 +51,7 @@ export function leagueSettingsForm(league = DEFAULTS, { isNew = false } = {}) {
     h('fieldset', h('legend', 'Basics'),
       field('League name', name),
       field('Theme or description', desc),
-      pub.el, indefinite.el),
+      pub.el, visibility, indefinite.el),
     h('fieldset', h('legend', 'Songs and voting'),
       h('div.form-grid',
         field('Songs per player, per round', perUser),
@@ -57,6 +73,11 @@ export function leagueSettingsForm(league = DEFAULTS, { isNew = false } = {}) {
       submissionSecs: sub.get(), votingSecs: vote.get(), gapSecs: gap.get(),
       anonymous: anon.input.checked, penalizeNoVote: penalize.input.checked, earlyAdvance: early.input.checked,
       applyToUpcoming: applyUpcoming?.input.checked || false,
+      acceptingRequests: accepting.input.checked,
+      publicMembers: showMembers.input.checked,
+      publicStandings: showStandings.input.checked,
+      publicResults: showResults.input.checked,
+      publicComments: showComments.input.checked,
     }),
   };
 }
@@ -70,7 +91,18 @@ function roundRow(r = {}) {
     h('button.icon-btn', { type: 'button', 'aria-label': 'Remove round', onclick: () => li.remove() }, icon('x')),
   );
   li.values = () => ({ title: title.value.trim(), description: desc.value.trim() });
+  li.isEmpty = () => !title.value.trim() && !desc.value.trim();
+  li.fill = (r) => { title.value = r.title || ''; desc.value = r.description || ''; };
   return li;
+}
+
+/** Puts rounds into the editor, filling empty rows before adding new ones. */
+function addToEditor(list, rounds) {
+  const empties = [...list.children].filter((li) => li.isEmpty?.());
+  for (const r of rounds) {
+    const li = empties.shift();
+    if (li) li.fill(r); else list.append(roundRow(r));
+  }
 }
 
 export function newLeaguePage() {
@@ -99,7 +131,10 @@ export function newLeaguePage() {
         h('h2', 'Rounds'),
         h('p.muted', 'Each round has a theme. Drag to change the order; you can edit, add and rearrange upcoming rounds later too.'),
         list,
-        h('button.btn.sm', { type: 'button', onclick: () => { const li = roundRow(); list.append(li); li.querySelector('input').focus(); } }, 'Add a round'),
+        h('div.row',
+          h('button.btn.sm', { type: 'button', onclick: () => { const li = roundRow(); list.append(li); li.querySelector('input').focus(); } }, 'Add a round'),
+          h('button.btn.sm', { type: 'button', onclick: async () => addToEditor(list, await pickIdeas()) }, 'Add from ideas'),
+          h('button.btn.sm', { type: 'button', onclick: async () => addToEditor(list, await pickRoundsFromLeague()) }, 'Copy from a league')),
       ),
     ),
     h('div.row', { style: { marginTop: '20px', justifyContent: 'flex-end' } },

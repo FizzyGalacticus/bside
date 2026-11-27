@@ -5,6 +5,7 @@ import {
   plural, userChip, avatar, sortable, debounce, durationInput, empty,
 } from '../ui.js';
 import { leagueSettingsForm } from './newleague.js';
+import { pickIdeas, pickRoundsFromLeague } from './pickers.js';
 
 const reload = (id, tab) => go(`#/l/${id}${tab && tab !== 'overview' ? '/' + tab : ''}`);
 
@@ -55,7 +56,9 @@ export async function leaguePage(id, tab) {
     h('nav.tabs', tabs.map(([k, label]) => h('a', { href: `#/l/${id}${k === 'overview' ? '' : '/' + k}`, class: k === tab ? 'active' : '' }, label))),
     body,
     !isMember && !state.me.isAdmin && d.status !== 'finished' && !d.invited && !d.requested && d.isPublic
-      ? h('p.callout', { style: { marginTop: '24px' } }, 'You can see this league because it\'s public. Ask to join to play along.') : null,
+      ? h('p.callout', { style: { marginTop: '24px' } }, d.acceptingRequests
+        ? 'You can see this league because it\'s public. Ask to join to play along.'
+        : 'You can see this league because it\'s public. It isn\'t taking join requests right now, but a host can invite you.') : null,
   );
 }
 
@@ -78,6 +81,7 @@ function joinControls(d) {
     return h('button.btn', { type: 'button', onclick: async () => { await api.del(`/leagues/${d.id}/join`); reload(d.id); } }, 'Cancel request');
   }
   if (!d.isPublic) return null;
+  if (!d.acceptingRequests) return h('span.pill', { title: 'Hosts can still invite people' }, 'Not taking join requests');
   return h('button.btn.primary', {
     type: 'button',
     onclick: async () => {
@@ -146,6 +150,30 @@ function overviewTab(d) {
     d.rounds.length ? list : empty('No rounds yet', d.canHost ? 'Add a round to get things going.' : 'The host hasn\'t added any rounds yet.'),
     d.canHost && d.status !== 'finished' ? h('div.row', { style: { marginTop: '14px' } },
       h('button.btn', { type: 'button', onclick: () => editRound(d, null) }, 'Add a round'),
+      h('button.btn', {
+        type: 'button',
+        onclick: async () => {
+          const ideas = await pickIdeas();
+          if (!ideas.length) return;
+          try {
+            await api.post(`/leagues/${d.id}/rounds/bulk`, { rounds: ideas.map((i) => ({ title: i.title, description: i.description })) });
+            toast(`Added ${plural(ideas.length, 'round')}`);
+            reload(d.id);
+          } catch (e) { toast(e.message, 'error'); }
+        },
+      }, 'Add from ideas'),
+      h('button.btn', {
+        type: 'button',
+        onclick: async () => {
+          const rounds = await pickRoundsFromLeague(d.id);
+          if (!rounds.length) return;
+          try {
+            await api.post(`/leagues/${d.id}/rounds/copy`, { roundIds: rounds.map((r) => r.id) });
+            toast(`Copied ${plural(rounds.length, 'round')}`);
+            reload(d.id);
+          } catch (e) { toast(e.message, 'error'); }
+        },
+      }, 'Copy from another league'),
       draggable ? h('small.muted', 'Drag upcoming rounds to change their order.') : null) : null,
   );
 }
@@ -157,7 +185,16 @@ async function editRound(d, r) {
   const sub = durationInput(r?.submissionSecs ?? d.submissionSecs);
   const vote = durationInput(r?.votingSecs ?? d.votingSecs);
   const body = h('div',
-    field('Theme', title), field('Details', desc),
+    h('div.row.between', { style: { alignItems: 'flex-end' } },
+      h('div', { style: { flex: 1 } }, field('Theme', title)),
+      h('button.btn.sm', {
+        type: 'button', style: { marginBottom: '16px' },
+        onclick: async () => {
+          const [idea] = await pickIdeas({ multi: false });
+          if (idea) { title.value = idea.title; desc.value = idea.description; }
+        },
+      }, 'Browse ideas')),
+    field('Details', desc),
     upcoming ? h('div.form-grid', field('Submission window', sub.el), field('Voting window', vote.el))
       : h('p.muted', 'This round is open, so its deadlines can only be pushed (from the round page).'),
   );
@@ -189,6 +226,7 @@ async function editRound(d, r) {
 // ---------- standings ----------
 
 function standingsTab(d) {
+  if (d.visitor && !d.publicStandings) return empty('Standings are private', 'The hosts only share standings with players in this league.');
   const rows = d.standings.filter((s) => s.member || s.points > 0);
   if (!d.rounds.some((r) => r.status === 'finished')) {
     return empty('No results yet', 'Standings appear once the first round\'s votes are in.');
@@ -225,6 +263,24 @@ function userSearch(onPick, placeholder = 'Search by username or name') {
     }, avatar(u, 'sm'), h('span', u.displayName, h('small.muted', ` @${u.username}`)))));
   }, 200));
   return h('div', input, results);
+}
+
+// Private players don't appear in search, so hosts can invite by exact username.
+function inviteByUsername(d) {
+  const input = h('input', { type: 'text', placeholder: 'exact username', autocapitalize: 'none', spellcheck: false, 'aria-label': 'Exact username' });
+  const send = async (e) => {
+    e.preventDefault();
+    const username = input.value.trim().replace(/^@/, '');
+    if (!username) return;
+    try {
+      const res = await api.post(`/leagues/${d.id}/invites`, { username });
+      toast(res.joined ? `@${username} had asked to join, so they're in` : `Invited @${username}`);
+      reload(d.id, 'members');
+    } catch (err) { toast(err.message, 'error'); }
+  };
+  return h('form', { onsubmit: send, style: { marginTop: '14px' } },
+    h('small.muted', { style: { display: 'block', marginBottom: '6px' } }, 'Some players keep themselves out of search. Invite them by their exact username:'),
+    h('div.row', h('div', { style: { flex: 1 } }, input), h('button.btn.sm', { type: 'submit' }, 'Invite')));
 }
 
 function membersTab(d) {
@@ -281,6 +337,7 @@ function membersTab(d) {
           reload(d.id, 'members');
         } catch (e) { toast(e.message, 'error'); }
       }),
+      inviteByUsername(d),
     ),
     d.requests?.length ? h('div.panel',
       h('h3', 'Asking to join'),
@@ -300,7 +357,9 @@ function membersTab(d) {
   ) : null;
 
   return h('div.grid-2',
-    h('div.panel', h('h2', plural(d.members.length, 'player')), h('ul.list', d.members.map(memberRow))),
+    d.visitor && !d.publicMembers
+      ? h('div.panel', h('h2', plural(d.memberCount, 'player')), h('p.muted', 'The hosts only share the player list with people in this league.'))
+      : h('div.panel', h('h2', plural(d.members.length, 'player')), h('ul.list', d.members.map(memberRow))),
     hostTools || h('div'),
   );
 }

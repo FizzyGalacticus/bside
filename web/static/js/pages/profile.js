@@ -117,6 +117,15 @@ export async function settingsPage() {
     } catch (e) { toast(e.message, 'error'); autoSubmit.input.checked = !autoSubmit.input.checked; }
   });
 
+  const privateToggle = check('Keep me out of player search', me.private,
+    'Hosts won\'t find you when searching for people to invite. They can still invite you if they know your exact username, and you\'ll get the invite as usual.');
+  privateToggle.input.addEventListener('change', async () => {
+    try {
+      state.me = await api.patch('/me', { private: privateToggle.input.checked });
+      toast(privateToggle.input.checked ? 'You\'re hidden from search' : 'You\'re visible in search');
+    } catch (e) { toast(e.message, 'error'); privateToggle.input.checked = !privateToggle.input.checked; }
+  });
+
   const loginsBox = h('div');
   async function renderLogins() {
     const data = await api.get('/me/logins');
@@ -152,6 +161,7 @@ export async function settingsPage() {
           },
         }, h('h2', 'Profile'), field('Display name', display), h('button.btn.primary', { type: 'submit' }, 'Save profile')),
         h('div.panel', h('h2', 'Submitting songs'), autoSubmit.el),
+        h('div.panel', h('h2', 'Privacy'), privateToggle.el),
         h('form.panel', {
           onsubmit: async (e) => {
             e.preventDefault();

@@ -433,6 +433,7 @@ type RoundView struct {
 	Skipped        []UserRef     `json:"skipped"`
 	Prompt         *HostPrompt   `json:"prompt,omitempty"`
 	MyDrafts       []Draft       `json:"myDrafts"`
+	Visitor        bool          `json:"visitor"`
 	// MyBallotDraft holds unsubmitted ballot changes, if any.
 	MyBallotDraft []BallotEntry `json:"myBallotDraft"`
 }
@@ -481,7 +482,9 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 		}
 	}
 	canSeeActive := a.member() || actor.Admin
-	if r.Status == RoundUpcoming || (!canSeeActive && r.Status != RoundFinished) {
+	visitor := a.visitor(actor)
+	v.Visitor = visitor
+	if r.Status == RoundUpcoming || (!canSeeActive && r.Status != RoundFinished) || (visitor && !a.league.PublicResults) {
 		return v, nil
 	}
 
@@ -568,6 +571,9 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 	comments, err := s.roundComments(ctx, roundID, actor.ID, finished, hidden, refs)
 	if err != nil {
 		return nil, err
+	}
+	if visitor && !a.league.PublicComments {
+		comments = nil
 	}
 
 	var scores map[int64]SubScore

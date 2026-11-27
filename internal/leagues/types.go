@@ -58,9 +58,15 @@ type League struct {
 	Anonymous          bool   `json:"anonymous"`
 	PenalizeNoVote     bool   `json:"penalizeNoVote"`
 	EarlyAdvance       bool   `json:"earlyAdvance"`
-	StartedAt          *int64 `json:"startedAt"`
-	FinishedAt         *int64 `json:"finishedAt"`
-	CreatedAt          int64  `json:"createdAt"`
+	AcceptingRequests  bool   `json:"acceptingRequests"`
+	// What visitors (non-members) can see in a public league.
+	PublicMembers   bool   `json:"publicMembers"`
+	PublicStandings bool   `json:"publicStandings"`
+	PublicResults   bool   `json:"publicResults"`
+	PublicComments  bool   `json:"publicComments"`
+	StartedAt       *int64 `json:"startedAt"`
+	FinishedAt      *int64 `json:"finishedAt"`
+	CreatedAt       int64  `json:"createdAt"`
 
 	MemberCount int    `json:"memberCount"`
 	OwnerName   string `json:"ownerName"`

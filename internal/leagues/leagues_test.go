@@ -731,3 +731,131 @@ func TestBallotDrafts(t *testing.T) {
 		t.Fatalf("the drafter should be told: %v", rec.msgs[drafter.ID])
 	}
 }
+
+func TestCopyRoundsAndVisitorRules(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	accts := accounts.NewService(db)
+	svc := NewService(db, fakeResolver{}, &recorder{msgs: map[int64][]string{}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var actors []Actor
+	for i := range 4 {
+		u := must(accts.Create(ctx, fmt.Sprintf("vis%d", i), "", "password123", false))
+		actors = append(actors, Actor{ID: u.ID})
+	}
+	host, player, visitor, other := actors[0], actors[1], actors[2], actors[3]
+
+	pub := must(svc.Create(ctx, host, LeagueInput{Name: new("Open House"), IsPublic: new(true),
+		Rounds: []RoundInput{{Title: new("Rainy days"), Description: new("Grey skies")}, {Title: new("Road trips")}}}))
+	secret := must(svc.Create(ctx, other, LeagueInput{Name: new("Secret"), Rounds: []RoundInput{{Title: new("Hidden theme")}}}))
+	mine := must(svc.Create(ctx, visitor, LeagueInput{Name: new("Mine"), SubmissionSecs: new(int64(7200)), VotingSecs: new(int64(3600))}))
+
+	// Copy from a public league: themes come along, windows use the target's.
+	src := must(listRounds(ctx, db, pub.ID))
+	copied := must(svc.CopyRounds(ctx, visitor, mine.ID, []int64{src[0].ID, src[1].ID}))
+	if len(copied) != 2 || copied[0].Title != "Rainy days" || copied[0].Description != "Grey skies" || copied[0].SubmissionSecs != 7200 {
+		t.Fatalf("unexpected copies: %+v", copied)
+	}
+	if len(must(listRounds(ctx, db, mine.ID))) != 3 {
+		t.Fatal("copies should be appended after the existing round")
+	}
+	// Can't copy from a private league you're not in, or into one you don't host.
+	if _, err := svc.CopyRounds(ctx, visitor, mine.ID, []int64{must(listRounds(ctx, db, secret.ID))[0].ID}); err == nil {
+		t.Fatal("copying from a private league should fail")
+	}
+	if _, err := svc.CopyRounds(ctx, player, mine.ID, []int64{src[0].ID}); err == nil {
+		t.Fatal("only hosts can add rounds")
+	}
+
+	// Play one round in the public league so there are results to hide.
+	must(svc.Invite(ctx, host, pub.ID, player.ID))
+	must(svc.AcceptInvite(ctx, player, must(svc.MyInvites(ctx, player))[0].ID))
+	must(svc.Start(ctx, host, pub.ID, nil))
+	r := src[0]
+	must(svc.Submit(ctx, host, r.ID, SubmitInput{URL: "h"}))
+	must(svc.Submit(ctx, player, r.ID, SubmitInput{URL: "p"}))
+	for _, a := range []Actor{host, player} {
+		for _, e := range must(svc.GetRound(ctx, a, r.ID)).Entries {
+			if !e.Mine {
+				must(svc.AddComment(ctx, a, e.Ref, "nice pick", VisibleImmediately))
+				if err := svc.Vote(ctx, a, r.ID, []BallotEntry{{e.Ref, 5}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+
+	// Defaults: visitors see players, standings and results, but not comments.
+	d := must(svc.Get(ctx, visitor, pub.ID))
+	if !d.Visitor || len(d.Members) != 2 || len(d.Standings) == 0 {
+		t.Fatalf("visitor defaults wrong: visitor=%v members=%d standings=%d", d.Visitor, len(d.Members), len(d.Standings))
+	}
+	rv := must(svc.GetRound(ctx, visitor, r.ID))
+	if len(rv.Entries) != 2 || len(rv.Entries[0].Comments) != 0 {
+		t.Fatal("visitors should see results without comments by default")
+	}
+	if len(must(svc.GetRound(ctx, player, r.ID)).Entries[0].Comments) == 0 {
+		t.Fatal("members always see comments")
+	}
+
+	// Lock it down.
+	must(svc.Update(ctx, host, pub.ID, LeagueInput{AcceptingRequests: new(false), PublicMembers: new(false),
+		PublicStandings: new(false), PublicResults: new(false)}))
+	d = must(svc.Get(ctx, visitor, pub.ID))
+	if len(d.Members) != 0 || len(d.Standings) != 0 || d.MemberCount != 2 {
+		t.Fatal("hidden players and standings should not be sent to visitors")
+	}
+	if len(must(svc.GetRound(ctx, visitor, r.ID)).Entries) != 0 {
+		t.Fatal("hidden results should not be sent to visitors")
+	}
+	if stats := must(svc.UserStats(ctx, visitor, host.ID)); len(stats.PerLeague) != 0 || !stats.HiddenLeagueNote {
+		t.Fatal("profile pages should respect hidden results")
+	}
+	if _, err := svc.RequestJoin(ctx, visitor, pub.ID, "hi"); err == nil {
+		t.Fatal("join requests should be refused when the league isn't taking them")
+	}
+	// Invites still work.
+	if _, err := svc.Invite(ctx, host, pub.ID, visitor.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Comments can be made public.
+	must(svc.Update(ctx, host, pub.ID, LeagueInput{PublicResults: new(true), PublicComments: new(true)}))
+	if len(must(svc.GetRound(ctx, other, r.ID)).Entries[0].Comments) == 0 {
+		t.Fatal("public comments should be visible to visitors")
+	}
+}
+
+func TestCopyRoundsIntoRunningIndefiniteLeague(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	accts := accounts.NewService(db)
+	svc := NewService(db, fakeResolver{}, &recorder{msgs: map[int64][]string{}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	host := Actor{ID: must(accts.Create(ctx, "forever", "", "password123", false)).ID}
+	other := Actor{ID: must(accts.Create(ctx, "elsewhere", "", "password123", false)).ID}
+
+	pub := must(svc.Create(ctx, other, LeagueInput{Name: new("Idea Bank"), IsPublic: new(true),
+		Rounds: []RoundInput{{Title: new("Deep cuts")}, {Title: new("One-hit wonders")}}}))
+	src := must(listRounds(ctx, db, pub.ID))
+
+	// An indefinite league that has started and used up its only round.
+	l := must(svc.Create(ctx, host, LeagueInput{Name: new("Forever"), Indefinite: new(true), NumRounds: 1}))
+	must(svc.Start(ctx, host, l.ID, nil))
+	only := must(listRounds(ctx, db, l.ID))[0]
+	must(svc.Advance(ctx, host, only.ID)) // no songs, so the round is skipped and finishes
+	if got := must(getLeague(ctx, db, l.ID)); got.Status != LeagueActive {
+		t.Fatalf("an indefinite league should stay active with no rounds left, got %s", got.Status)
+	}
+
+	copied := must(svc.CopyRounds(ctx, host, l.ID, []int64{src[0].ID, src[1].ID}))
+	if len(copied) != 2 {
+		t.Fatalf("expected 2 copied rounds, got %d", len(copied))
+	}
+	rounds := must(listRounds(ctx, db, l.ID))
+	if rounds[1].Title != "Deep cuts" || rounds[1].Status != RoundSubmitting {
+		t.Fatalf("the first copied round should open right away, got %q %s", rounds[1].Title, rounds[1].Status)
+	}
+	if rounds[2].Status != RoundUpcoming || rounds[2].OpensAt == nil {
+		t.Fatal("the second copied round should be scheduled after it")
+	}
+}

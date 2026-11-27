@@ -69,6 +69,7 @@ export async function discoverPage() {
     if (l.invited) return h('button.btn.primary.sm', { type: 'button', onclick: (e) => join(e, l) }, 'Accept invite');
     if (l.requested) return h('span.pill', 'Request sent');
     if (l.status === 'finished') return h('span.pill.finished', 'Finished');
+    if (!l.acceptingRequests) return h('span.pill', { title: 'Hosts can still invite people' }, 'Invite only for now');
     return h('button.btn.primary.sm', { type: 'button', onclick: (e) => join(e, l) }, 'Ask to join');
   };
 

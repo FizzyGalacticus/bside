@@ -155,6 +155,8 @@ func (s *Service) RequestJoin(ctx context.Context, actor Actor, leagueID int64, 
 		})
 	case !a.league.IsPublic:
 		return false, apperr.Forbidden("this league is invite-only")
+	case !a.league.AcceptingRequests:
+		return false, apperr.Forbidden("this league isn't taking join requests right now")
 	}
 	message = strings.TrimSpace(message)
 	if utf8.RuneCountInString(message) > 500 {

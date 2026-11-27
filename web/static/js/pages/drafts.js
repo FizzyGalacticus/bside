@@ -81,7 +81,7 @@ function draftCard(r, draft, { onChange, onRemove }) {
   const status = h('small.draft-status');
   const queuedTag = h('span.pill.submitting.hidden', 'Will be auto-submitted');
   const submitBtn = h('button.btn.primary.sm', { type: 'button' }, 'Submit this song');
-  const li = h('li.draft', { dataset: draft ? { id: draft.id } : {} },
+  const li = h('li.draft-card', { dataset: draft ? { id: draft.id } : {} },
     h('span.drag-handle', { title: 'Drag to set auto-submit priority', 'aria-label': 'Drag to reorder' }, icon('grip')),
     h('div.draft-body',
       field('Song link', url),

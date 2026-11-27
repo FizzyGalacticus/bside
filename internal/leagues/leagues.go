@@ -51,7 +51,8 @@ const (
 
 const leagueCols = `l.id, l.name, l.description, l.created_by, l.is_public, l.status, l.indefinite,
 	l.submissions_per_user, l.points_per_voter, l.max_points_per_song, l.submission_secs, l.voting_secs,
-	l.gap_secs, l.anonymous, l.penalize_no_vote, l.early_advance, l.started_at, l.finished_at, l.created_at,
+	l.gap_secs, l.anonymous, l.penalize_no_vote, l.early_advance, l.accepting_requests, l.public_members,
+	l.public_standings, l.public_results, l.public_comments, l.started_at, l.finished_at, l.created_at,
 	(SELECT COUNT(*) FROM league_members m WHERE m.league_id = l.id),
 	COALESCE((SELECT u.display_name FROM league_members m JOIN users u ON u.id = m.user_id
 		WHERE m.league_id = l.id AND m.role = 'owner'), '')`
@@ -61,7 +62,8 @@ func scanLeague(row rowScanner) (*League, error) {
 	var createdBy, started, finished sql.NullInt64
 	err := row.Scan(&l.ID, &l.Name, &l.Description, &createdBy, &l.IsPublic, &l.Status, &l.Indefinite,
 		&l.SubmissionsPerUser, &l.PointsPerVoter, &l.MaxPointsPerSong, &l.SubmissionSecs, &l.VotingSecs,
-		&l.GapSecs, &l.Anonymous, &l.PenalizeNoVote, &l.EarlyAdvance, &started, &finished, &l.CreatedAt,
+		&l.GapSecs, &l.Anonymous, &l.PenalizeNoVote, &l.EarlyAdvance, &l.AcceptingRequests, &l.PublicMembers,
+		&l.PublicStandings, &l.PublicResults, &l.PublicComments, &started, &finished, &l.CreatedAt,
 		&l.MemberCount, &l.OwnerName)
 	if err != nil {
 		return nil, store.NotFound(err)
@@ -105,6 +107,10 @@ func memberRole(ctx context.Context, q store.Querier, leagueID, userID int64) (s
 }
 
 func isHostRole(role string) bool { return role == RoleOwner || role == RoleCohost }
+
+// visitor reports whether the actor is looking at a public league from the
+// outside, so the league's visitor settings apply.
+func (a access) visitor(actor Actor) bool { return !a.member() && !actor.Admin }
 
 // access describes what an actor may do in a league.
 type access struct {
@@ -239,6 +245,11 @@ type LeagueInput struct {
 	Anonymous          *bool   `json:"anonymous"`
 	PenalizeNoVote     *bool   `json:"penalizeNoVote"`
 	EarlyAdvance       *bool   `json:"earlyAdvance"`
+	AcceptingRequests  *bool   `json:"acceptingRequests"`
+	PublicMembers      *bool   `json:"publicMembers"`
+	PublicStandings    *bool   `json:"publicStandings"`
+	PublicResults      *bool   `json:"publicResults"`
+	PublicComments     *bool   `json:"publicComments"`
 
 	// Create only.
 	Rounds    []RoundInput `json:"rounds"`
@@ -260,6 +271,10 @@ func defaultLeague() League {
 		Anonymous:          true,
 		PenalizeNoVote:     true,
 		EarlyAdvance:       true,
+		AcceptingRequests:  true,
+		PublicMembers:      true,
+		PublicStandings:    true,
+		PublicResults:      true,
 	}
 }
 
@@ -281,6 +296,11 @@ func (in LeagueInput) apply(l *League) error {
 	setIf(&l.Anonymous, in.Anonymous)
 	setIf(&l.PenalizeNoVote, in.PenalizeNoVote)
 	setIf(&l.EarlyAdvance, in.EarlyAdvance)
+	setIf(&l.AcceptingRequests, in.AcceptingRequests)
+	setIf(&l.PublicMembers, in.PublicMembers)
+	setIf(&l.PublicStandings, in.PublicStandings)
+	setIf(&l.PublicResults, in.PublicResults)
+	setIf(&l.PublicComments, in.PublicComments)
 	return l.validate()
 }
 
@@ -338,11 +358,13 @@ func (s *Service) Create(ctx context.Context, actor Actor, in LeagueInput) (*Lea
 		var err error
 		id, err = tx.Insert(ctx, `INSERT INTO leagues (name, description, created_by, is_public, status, indefinite,
 			submissions_per_user, points_per_voter, max_points_per_song, submission_secs, voting_secs, gap_secs,
-			anonymous, penalize_no_vote, early_advance, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			anonymous, penalize_no_vote, early_advance, accepting_requests, public_members, public_standings,
+			public_results, public_comments, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			l.Name, l.Description, actor.ID, l.IsPublic, LeagueDraft, l.Indefinite,
 			l.SubmissionsPerUser, l.PointsPerVoter, l.MaxPointsPerSong, l.SubmissionSecs, l.VotingSecs, l.GapSecs,
-			l.Anonymous, l.PenalizeNoVote, l.EarlyAdvance, now)
+			l.Anonymous, l.PenalizeNoVote, l.EarlyAdvance, l.AcceptingRequests, l.PublicMembers, l.PublicStandings,
+			l.PublicResults, l.PublicComments, now)
 		if err != nil {
 			return err
 		}
@@ -390,10 +412,13 @@ func (s *Service) Update(ctx context.Context, actor Actor, leagueID int64, in Le
 	err = s.db.InTx(ctx, func(tx store.Querier) error {
 		_, err := tx.Exec(ctx, `UPDATE leagues SET name = ?, description = ?, is_public = ?, indefinite = ?,
 			submissions_per_user = ?, points_per_voter = ?, max_points_per_song = ?, submission_secs = ?,
-			voting_secs = ?, gap_secs = ?, anonymous = ?, penalize_no_vote = ?, early_advance = ? WHERE id = ?`,
+			voting_secs = ?, gap_secs = ?, anonymous = ?, penalize_no_vote = ?, early_advance = ?,
+			accepting_requests = ?, public_members = ?, public_standings = ?, public_results = ?, public_comments = ?
+			WHERE id = ?`,
 			l.Name, l.Description, l.IsPublic, l.Indefinite, l.SubmissionsPerUser, l.PointsPerVoter,
 			l.MaxPointsPerSong, l.SubmissionSecs, l.VotingSecs, l.GapSecs, l.Anonymous, l.PenalizeNoVote,
-			l.EarlyAdvance, leagueID)
+			l.EarlyAdvance, l.AcceptingRequests, l.PublicMembers, l.PublicStandings, l.PublicResults,
+			l.PublicComments, leagueID)
 		if err != nil {
 			return err
 		}
@@ -541,6 +566,7 @@ func (s *Service) AdminList(ctx context.Context, actor Actor, q string, limit, o
 type LeagueDetail struct {
 	LeagueSummary
 	CanHost   bool        `json:"canHost"`
+	Visitor   bool        `json:"visitor"` // viewing a public league from outside
 	Rounds    []Round     `json:"rounds"`
 	Members   []Member    `json:"members"`
 	Standings []Standing  `json:"standings"`
@@ -559,18 +585,23 @@ func (s *Service) Get(ctx context.Context, actor Actor, leagueID int64) (*League
 	if err != nil {
 		return nil, err
 	}
-	d := &LeagueDetail{LeagueSummary: sums[0], CanHost: isHostRole(a.role) || actor.Admin}
+	d := &LeagueDetail{LeagueSummary: sums[0], CanHost: isHostRole(a.role) || actor.Admin, Visitor: a.visitor(actor),
+		Members: []Member{}, Standings: []Standing{}}
 	if d.Rounds, err = listRounds(ctx, s.db, leagueID); err != nil {
 		return nil, err
 	}
-	if d.Members, err = s.members(ctx, leagueID); err != nil {
-		return nil, err
+	if !d.Visitor || a.league.PublicMembers {
+		if d.Members, err = s.members(ctx, leagueID); err != nil {
+			return nil, err
+		}
 	}
-	res, err := s.leagueResults(ctx, a.league)
-	if err != nil {
-		return nil, err
+	if !d.Visitor || a.league.PublicStandings {
+		res, err := s.leagueResults(ctx, a.league)
+		if err != nil {
+			return nil, err
+		}
+		d.Standings = res.Standings
 	}
-	d.Standings = res.Standings
 	if d.CanHost {
 		if d.Requests, err = s.joinRequests(ctx, leagueID); err != nil {
 			return nil, err

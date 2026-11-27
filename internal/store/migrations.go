@@ -17,25 +17,20 @@ import (
 //	{{TEXT}} unbounded text column type
 //	{{OPTS}} trailing CREATE TABLE options (charset/engine on MySQL)
 //
-// A migration may also have a Go step that runs after its statements, in the
-// same transaction, for data changes SQL can't express portably.
-//
 // Never edit a migration that has shipped; append a new one instead.
-type migration struct {
-	stmts []string
-	after func(ctx context.Context, db *DB, tx Querier) error
-}
-
-var migrations = []migration{
-	// 1: initial schema
-	{stmts: []string{
+var migrations = [][]string{
+	// 1: schema
+	{
+		// ---- accounts ----
 		`CREATE TABLE users (
 			id {{ID}},
 			username VARCHAR(64) NOT NULL,
 			display_name VARCHAR(255) NOT NULL,
-			password_hash VARCHAR(255) NOT NULL,
+			password_hash VARCHAR(255) NOT NULL, -- empty for provider-only accounts
 			is_admin BOOLEAN NOT NULL DEFAULT FALSE,
 			disabled BOOLEAN NOT NULL DEFAULT FALSE,
+			auto_submit BOOLEAN NOT NULL DEFAULT FALSE, -- submit song drafts when submissions close
+			is_private BOOLEAN NOT NULL DEFAULT FALSE, -- hidden from player search
 			created_at BIGINT NOT NULL,
 			UNIQUE (username)
 		){{OPTS}}`,
@@ -47,10 +42,26 @@ var migrations = []migration{
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_sessions_user ON sessions(user_id)`,
+		// logins linked from sign-in providers (Google, Discord, OIDC)
+		`CREATE TABLE user_identities (
+			id {{ID}},
+			user_id BIGINT NOT NULL,
+			provider VARCHAR(32) NOT NULL,
+			subject VARCHAR(255) NOT NULL,
+			email VARCHAR(320) NOT NULL,
+			name VARCHAR(255) NOT NULL,
+			created_at BIGINT NOT NULL,
+			last_login_at BIGINT NOT NULL,
+			UNIQUE (provider, subject),
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		){{OPTS}}`,
+		`CREATE INDEX idx_identities_user ON user_identities(user_id)`,
 		`CREATE TABLE settings (
 			name VARCHAR(64) NOT NULL PRIMARY KEY,
 			value {{TEXT}} NOT NULL
 		){{OPTS}}`,
+
+		// ---- leagues and membership ----
 		`CREATE TABLE leagues (
 			id {{ID}},
 			name VARCHAR(255) NOT NULL,
@@ -68,6 +79,12 @@ var migrations = []migration{
 			anonymous BOOLEAN NOT NULL DEFAULT TRUE,
 			penalize_no_vote BOOLEAN NOT NULL DEFAULT TRUE,
 			early_advance BOOLEAN NOT NULL DEFAULT TRUE,
+			accepting_requests BOOLEAN NOT NULL DEFAULT TRUE,
+			-- what visitors (non-members) of a public league can see
+			public_members BOOLEAN NOT NULL DEFAULT TRUE,
+			public_standings BOOLEAN NOT NULL DEFAULT TRUE,
+			public_results BOOLEAN NOT NULL DEFAULT TRUE,
+			public_comments BOOLEAN NOT NULL DEFAULT FALSE,
 			started_at BIGINT NULL,
 			finished_at BIGINT NULL,
 			created_at BIGINT NOT NULL,
@@ -106,6 +123,8 @@ var migrations = []migration{
 			FOREIGN KEY (invited_by) REFERENCES users(id) ON DELETE SET NULL
 		){{OPTS}}`,
 		`CREATE INDEX idx_invites_user ON invites(user_id)`,
+
+		// ---- rounds ----
 		`CREATE TABLE rounds (
 			id {{ID}},
 			league_id BIGINT NOT NULL,
@@ -120,13 +139,30 @@ var migrations = []migration{
 			votes_due_at BIGINT NULL,
 			reminded_sub BOOLEAN NOT NULL DEFAULT FALSE,
 			reminded_vote BOOLEAN NOT NULL DEFAULT FALSE,
+			-- hosts are told once when everyone is in, if early advance is off
+			ready_sub_notified BOOLEAN NOT NULL DEFAULT FALSE,
+			ready_vote_notified BOOLEAN NOT NULL DEFAULT FALSE,
 			created_at BIGINT NOT NULL,
 			FOREIGN KEY (league_id) REFERENCES leagues(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_rounds_league ON rounds(league_id, seq)`,
 		`CREATE INDEX idx_rounds_status ON rounds(status)`,
+		// players sitting a round out
+		`CREATE TABLE round_skips (
+			round_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			created_at BIGINT NOT NULL,
+			PRIMARY KEY (round_id, user_id),
+			FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		){{OPTS}}`,
+
+		// ---- songs, drafts and votes ----
+		// ref is the random public id; position is the playlist order shuffled
+		// when voting opens. Neither reveals who submitted when.
 		`CREATE TABLE submissions (
 			id {{ID}},
+			ref VARCHAR(32) NOT NULL,
 			round_id BIGINT NOT NULL,
 			user_id BIGINT NOT NULL,
 			provider VARCHAR(32) NOT NULL,
@@ -138,12 +174,42 @@ var migrations = []migration{
 			artwork_url {{TEXT}} NOT NULL,
 			duration_ms BIGINT NOT NULL DEFAULT 0,
 			note {{TEXT}} NOT NULL,
+			position INTEGER NOT NULL DEFAULT 0,
 			created_at BIGINT NOT NULL,
+			UNIQUE (ref),
 			UNIQUE (round_id, provider, provider_id),
 			FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_submissions_user ON submissions(user_id)`,
+		// private, auto-saved song drafts; the resolved track is cached so
+		// drafts can be submitted without another lookup
+		`CREATE TABLE submission_drafts (
+			id {{ID}},
+			ref VARCHAR(32) NOT NULL,
+			round_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			input_url {{TEXT}} NOT NULL,
+			note {{TEXT}} NOT NULL,
+			title_override {{TEXT}} NOT NULL,
+			artist_override {{TEXT}} NOT NULL,
+			provider VARCHAR(32) NOT NULL,
+			provider_id VARCHAR(255) NOT NULL,
+			url {{TEXT}} NOT NULL,
+			embed_url {{TEXT}} NOT NULL,
+			title {{TEXT}} NOT NULL,
+			artist {{TEXT}} NOT NULL,
+			artwork_url {{TEXT}} NOT NULL,
+			duration_ms BIGINT NOT NULL DEFAULT 0,
+			problem {{TEXT}} NOT NULL,
+			position INTEGER NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			UNIQUE (ref),
+			FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		){{OPTS}}`,
+		`CREATE INDEX idx_drafts_round_user ON submission_drafts(round_id, user_id)`,
 		`CREATE TABLE votes (
 			round_id BIGINT NOT NULL,
 			voter_id BIGINT NOT NULL,
@@ -156,6 +222,19 @@ var migrations = []migration{
 			FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_votes_round ON votes(round_id)`,
+		// auto-saved, unsubmitted ballots; published as-is when voting closes
+		`CREATE TABLE vote_drafts (
+			round_id BIGINT NOT NULL,
+			voter_id BIGINT NOT NULL,
+			submission_id BIGINT NOT NULL,
+			points INTEGER NOT NULL,
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (voter_id, submission_id),
+			FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
+			FOREIGN KEY (voter_id) REFERENCES users(id) ON DELETE CASCADE,
+			FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE
+		){{OPTS}}`,
+		`CREATE INDEX idx_vote_drafts_round ON vote_drafts(round_id)`,
 		`CREATE TABLE comments (
 			id {{ID}},
 			submission_id BIGINT NOT NULL,
@@ -167,6 +246,8 @@ var migrations = []migration{
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_comments_submission ON comments(submission_id)`,
+
+		// ---- notifications ----
 		`CREATE TABLE notifications (
 			id {{ID}},
 			user_id BIGINT NOT NULL,
@@ -188,110 +269,6 @@ var migrations = []migration{
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		){{OPTS}}`,
 		`CREATE INDEX idx_push_user ON push_subscriptions(user_id)`,
-	}},
-	// 2: sign-in provider logins, round skips, host "everyone's in" notices
-	{stmts: []string{
-		`CREATE TABLE user_identities (
-			id {{ID}},
-			user_id BIGINT NOT NULL,
-			provider VARCHAR(32) NOT NULL,
-			subject VARCHAR(255) NOT NULL,
-			email VARCHAR(320) NOT NULL,
-			name VARCHAR(255) NOT NULL,
-			created_at BIGINT NOT NULL,
-			last_login_at BIGINT NOT NULL,
-			UNIQUE (provider, subject),
-			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-		){{OPTS}}`,
-		`CREATE INDEX idx_identities_user ON user_identities(user_id)`,
-		// players sitting a round out
-		`CREATE TABLE round_skips (
-			round_id BIGINT NOT NULL,
-			user_id BIGINT NOT NULL,
-			created_at BIGINT NOT NULL,
-			PRIMARY KEY (round_id, user_id),
-			FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
-			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-		){{OPTS}}`,
-		// hosts are told once when everyone is in, if early advance is off
-		`ALTER TABLE rounds ADD COLUMN ready_sub_notified BOOLEAN NOT NULL DEFAULT FALSE`,
-		`ALTER TABLE rounds ADD COLUMN ready_vote_notified BOOLEAN NOT NULL DEFAULT FALSE`,
-	}},
-	// 3: random public song ids and a shuffled playlist position (so neither
-	// ids nor order reveal who submitted when), song drafts and auto-submit,
-	// and ballot drafts
-	{
-		stmts: []string{
-			`ALTER TABLE submissions ADD COLUMN ref VARCHAR(32) NOT NULL DEFAULT ''`,
-			`ALTER TABLE submissions ADD COLUMN position INTEGER NOT NULL DEFAULT 0`,
-			// private, auto-saved song drafts, optionally auto-submitted
-			`CREATE TABLE submission_drafts (
-				id {{ID}},
-				ref VARCHAR(32) NOT NULL,
-				round_id BIGINT NOT NULL,
-				user_id BIGINT NOT NULL,
-				input_url {{TEXT}} NOT NULL,
-				note {{TEXT}} NOT NULL,
-				title_override {{TEXT}} NOT NULL,
-				artist_override {{TEXT}} NOT NULL,
-				provider VARCHAR(32) NOT NULL,
-				provider_id VARCHAR(255) NOT NULL,
-				url {{TEXT}} NOT NULL,
-				embed_url {{TEXT}} NOT NULL,
-				title {{TEXT}} NOT NULL,
-				artist {{TEXT}} NOT NULL,
-				artwork_url {{TEXT}} NOT NULL,
-				duration_ms BIGINT NOT NULL DEFAULT 0,
-				problem {{TEXT}} NOT NULL,
-				position INTEGER NOT NULL,
-				created_at BIGINT NOT NULL,
-				updated_at BIGINT NOT NULL,
-				UNIQUE (ref),
-				FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
-				FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-			){{OPTS}}`,
-			`CREATE INDEX idx_drafts_round_user ON submission_drafts(round_id, user_id)`,
-			`ALTER TABLE users ADD COLUMN auto_submit BOOLEAN NOT NULL DEFAULT FALSE`,
-			// auto-saved, unsubmitted ballots; published as-is when voting closes
-			`CREATE TABLE vote_drafts (
-				round_id BIGINT NOT NULL,
-				voter_id BIGINT NOT NULL,
-				submission_id BIGINT NOT NULL,
-				points INTEGER NOT NULL,
-				updated_at BIGINT NOT NULL,
-				PRIMARY KEY (voter_id, submission_id),
-				FOREIGN KEY (round_id) REFERENCES rounds(id) ON DELETE CASCADE,
-				FOREIGN KEY (voter_id) REFERENCES users(id) ON DELETE CASCADE,
-				FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE
-			){{OPTS}}`,
-			`CREATE INDEX idx_vote_drafts_round ON vote_drafts(round_id)`,
-		},
-		after: func(ctx context.Context, db *DB, tx Querier) error {
-			rows, err := tx.Query(ctx, `SELECT id FROM submissions WHERE ref = ''`)
-			if err != nil {
-				return err
-			}
-			var ids []int64
-			for rows.Next() {
-				var id int64
-				if err := rows.Scan(&id); err != nil {
-					rows.Close()
-					return err
-				}
-				ids = append(ids, id)
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			for _, id := range ids {
-				if _, err := tx.Exec(ctx, `UPDATE submissions SET ref = ? WHERE id = ?`, RandomRef(), id); err != nil {
-					return err
-				}
-			}
-			_, err = tx.Exec(ctx, `CREATE UNIQUE INDEX idx_submissions_ref ON submissions(ref)`)
-			return err
-		},
 	},
 }
 
@@ -318,11 +295,6 @@ func (db *DB) expand(stmt string) string {
 
 // Migrate brings the schema up to date.
 func (db *DB) Migrate(ctx context.Context) error {
-	return db.migrateTo(ctx, len(migrations))
-}
-
-// migrateTo applies migrations up to and including version target.
-func (db *DB) migrateTo(ctx context.Context, target int) error {
 	if _, err := db.Exec(ctx, db.expand(`CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INTEGER NOT NULL PRIMARY KEY,
 		applied_at BIGINT NOT NULL
@@ -333,17 +305,15 @@ func (db *DB) migrateTo(ctx context.Context, target int) error {
 	if err := db.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
-	for i := current; i < target; i++ {
+	if current > len(migrations) {
+		return fmt.Errorf("database schema version %d is newer than this build supports (%d)", current, len(migrations))
+	}
+	for i := current; i < len(migrations); i++ {
 		version := i + 1
 		err := db.InTx(ctx, func(tx Querier) error {
-			for _, stmt := range migrations[i].stmts {
+			for _, stmt := range migrations[i] {
 				if _, err := tx.Exec(ctx, db.expand(stmt)); err != nil {
 					return fmt.Errorf("%w\n%s", err, stmt)
-				}
-			}
-			if migrations[i].after != nil {
-				if err := migrations[i].after(ctx, db, tx); err != nil {
-					return err
 				}
 			}
 			_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, time.Now().Unix())

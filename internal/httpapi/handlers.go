@@ -6,6 +6,7 @@ import (
 
 	"github.com/FizzyGalacticus/bside/internal/accounts"
 	"github.com/FizzyGalacticus/bside/internal/apperr"
+	"github.com/FizzyGalacticus/bside/internal/ideas"
 	"github.com/FizzyGalacticus/bside/internal/leagues"
 	"github.com/FizzyGalacticus/bside/internal/notify"
 	"github.com/FizzyGalacticus/bside/internal/sso"
@@ -84,12 +85,18 @@ func (s *Server) updateMe(r *http.Request, u *accounts.User) (any, error) {
 	var body struct {
 		DisplayName *string `json:"displayName"`
 		AutoSubmit  *bool   `json:"autoSubmit"`
+		Private     *bool   `json:"private"`
 	}
 	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
 	if body.DisplayName != nil {
 		if _, err := s.accounts.UpdateProfile(r.Context(), u.ID, *body.DisplayName); err != nil {
+			return nil, err
+		}
+	}
+	if body.Private != nil {
+		if err := s.accounts.SetPrivate(r.Context(), u.ID, *body.Private); err != nil {
 			return nil, err
 		}
 	}
@@ -117,7 +124,8 @@ func (s *Server) searchUsers(r *http.Request, _ *accounts.User) (any, error) {
 	if len(q) < 1 {
 		return []accounts.User{}, nil
 	}
-	return s.accounts.Search(r.Context(), q, queryInt(r, "limit", 10, 50), 0, false)
+	// Invite search: private and disabled accounts stay hidden.
+	return s.accounts.Search(r.Context(), q, queryInt(r, "limit", 10, 50), 0, accounts.SearchOptions{})
 }
 
 func (s *Server) userStats(r *http.Request, u *accounts.User) (any, error) {
@@ -252,6 +260,38 @@ func (s *Server) addRound(r *http.Request, u *accounts.User) (any, error) {
 		return nil, err
 	}
 	return s.leagues.AddRound(r.Context(), actor(u), id, in)
+}
+
+func (s *Server) addRounds(r *http.Request, u *accounts.User) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Rounds []leagues.RoundInput `json:"rounds"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	return s.leagues.AddRounds(r.Context(), actor(u), id, body.Rounds)
+}
+
+func (s *Server) copyRounds(r *http.Request, u *accounts.User) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		RoundIDs []int64 `json:"roundIds"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	return s.leagues.CopyRounds(r.Context(), actor(u), id, body.RoundIDs)
+}
+
+func (s *Server) roundIdeas(_ *http.Request, _ *accounts.User) (any, error) {
+	return ideas.All(), nil
 }
 
 func (s *Server) reorderRounds(r *http.Request, u *accounts.User) (any, error) {
@@ -581,7 +621,8 @@ func (s *Server) preview(r *http.Request, _ *accounts.User) (any, error) {
 // --- superuser ---
 
 func (s *Server) adminUsers(r *http.Request, _ *accounts.User) (any, error) {
-	return s.accounts.Search(r.Context(), r.URL.Query().Get("q"), queryInt(r, "limit", 50, 200), queryInt(r, "offset", 0, 1<<30), true)
+	return s.accounts.Search(r.Context(), r.URL.Query().Get("q"), queryInt(r, "limit", 50, 200), queryInt(r, "offset", 0, 1<<30),
+		accounts.SearchOptions{IncludeDisabled: true, IncludePrivate: true})
 }
 
 func (s *Server) adminCreateUser(r *http.Request, _ *accounts.User) (any, error) {
@@ -673,7 +714,7 @@ func (s *Server) adminBroadcast(r *http.Request, _ *accounts.User) (any, error) 
 	ctx := r.Context()
 	var ids []int64
 	for offset := 0; ; offset += 500 {
-		users, err := s.accounts.Search(ctx, "", 500, offset, false)
+		users, err := s.accounts.Search(ctx, "", 500, offset, accounts.SearchOptions{IncludePrivate: true})
 		if err != nil {
 			return nil, err
 		}

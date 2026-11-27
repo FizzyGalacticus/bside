@@ -144,11 +144,15 @@ func (s *Service) UserStats(ctx context.Context, actor Actor, userID int64) (*St
 }
 
 func (s *Service) canSeeLeague(ctx context.Context, actor Actor, l *League) bool {
-	if l.IsPublic || actor.Admin {
+	if actor.Admin {
 		return true
 	}
 	role, err := memberRole(ctx, s.db, l.ID, actor.ID)
-	return err == nil && role != ""
+	if err == nil && role != "" {
+		return true
+	}
+	// Visitors only see a public league's results if the hosts allow it.
+	return l.IsPublic && l.PublicResults
 }
 
 // leagueStat scores one league and folds the user's results into st.

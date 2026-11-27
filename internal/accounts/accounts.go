@@ -41,6 +41,9 @@ type User struct {
 	CreatedAt   int64  `json:"createdAt"`
 	HasPassword bool   `json:"hasPassword"`
 	AutoSubmit  bool   `json:"autoSubmit"`
+	// Private users don't appear in user search; hosts can still invite them
+	// by exact username.
+	Private bool `json:"private"`
 }
 
 // Service implements account operations.
@@ -54,11 +57,11 @@ func NewService(db *store.DB) *Service {
 	return &Service{db: db, now: time.Now}
 }
 
-const userCols = `id, username, display_name, is_admin, disabled, created_at, password_hash <> '', auto_submit`
+const userCols = `id, username, display_name, is_admin, disabled, created_at, password_hash <> '', auto_submit, is_private`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.Disabled, &u.CreatedAt, &u.HasPassword, &u.AutoSubmit)
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.Disabled, &u.CreatedAt, &u.HasPassword, &u.AutoSubmit, &u.Private)
 	if err != nil {
 		return nil, store.NotFound(err)
 	}
@@ -245,11 +248,14 @@ func (s *Service) GetByUsername(ctx context.Context, username string) (*User, er
 }
 
 // Search finds users whose username or display name contains q.
-func (s *Service) Search(ctx context.Context, q string, limit, offset int, includeDisabled bool) ([]User, error) {
+func (s *Service) Search(ctx context.Context, q string, limit, offset int, opts SearchOptions) ([]User, error) {
 	like := "%" + escapeLike(strings.ToLower(strings.TrimSpace(q))) + "%"
 	query := `SELECT ` + userCols + ` FROM users WHERE (username LIKE ? OR LOWER(display_name) LIKE ?)`
-	if !includeDisabled {
+	if !opts.IncludeDisabled {
 		query += ` AND disabled = FALSE`
+	}
+	if !opts.IncludePrivate {
+		query += ` AND is_private = FALSE`
 	}
 	query += ` ORDER BY username LIMIT ? OFFSET ?`
 	rows, err := s.db.Query(ctx, query, like, like, limit, offset)
@@ -270,6 +276,18 @@ func (s *Service) Search(ctx context.Context, q string, limit, offset int, inclu
 
 func escapeLike(s string) string {
 	return strings.NewReplacer(`%`, ``, `_`, ``).Replace(s)
+}
+
+// SearchOptions controls which accounts Search returns.
+type SearchOptions struct {
+	IncludeDisabled bool
+	IncludePrivate  bool
+}
+
+// SetPrivate hides (or shows) the user in user search.
+func (s *Service) SetPrivate(ctx context.Context, id int64, private bool) error {
+	_, err := s.db.Exec(ctx, `UPDATE users SET is_private = ? WHERE id = ?`, private, id)
+	return err
 }
 
 // UpdateProfile changes a user's display name.
@@ -399,7 +417,7 @@ func (s *Service) SessionUser(ctx context.Context, token string) (*User, error) 
 		return nil, store.ErrNotFound
 	}
 	row := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.display_name, u.is_admin, u.disabled, u.created_at,
-		u.password_hash <> '', u.auto_submit FROM sessions s JOIN users u ON u.id = s.user_id
+		u.password_hash <> '', u.auto_submit, u.is_private FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = FALSE`, hashToken(token), s.now().Unix())
 	return scanUser(row)
 }
