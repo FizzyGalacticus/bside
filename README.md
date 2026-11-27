@@ -311,3 +311,5 @@ The only vendored front-end library is [SortableJS](https://github.com/SortableJ
   in several replicas at once.
 - There's no email, so there's no self-service password reset. The superuser
   can reset passwords from the Admin page or with `bside user set-password`.
+- Third-party assets (the Bricolage Grotesque font and SortableJS) and their
+  licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
