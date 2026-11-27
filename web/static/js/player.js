@@ -39,7 +39,8 @@ function youtubeIframeApi() {
 
 /**
  * An adapter mounts a player into `frame` and calls `onEnded` when the track
- * finishes (if the service can tell us). It returns { destroy, detectsEnd }.
+ * finishes (if the service can tell us). It returns { destroy, detectsEnd }
+ * plus pause() and resume() when the service lets us control playback.
  */
 const ADAPTERS = {
   async spotify(frame, entry, { autoplay, onEnded, onPlaying }) {
@@ -70,7 +71,12 @@ const ADAPTERS = {
         setTimeout(resolve, 4000);
       });
     });
-    return { destroy: () => controller?.destroy?.(), detectsEnd: true };
+    return {
+      destroy: () => controller?.destroy?.(),
+      detectsEnd: true,
+      pause: () => controller?.pause?.(),
+      resume: () => controller?.resume?.(),
+    };
   },
 
   async youtube(frame, entry, { autoplay, onEnded, onPlaying }) {
@@ -91,7 +97,12 @@ const ADAPTERS = {
         },
       },
     });
-    return { destroy: () => player.destroy?.(), detectsEnd: true };
+    return {
+      destroy: () => player.destroy?.(),
+      detectsEnd: true,
+      pause: () => player.pauseVideo?.(),
+      resume: () => player.playVideo?.(),
+    };
   },
 
   // Apple's embed has no public playback events (that requires MusicKit JS
@@ -124,7 +135,35 @@ export class Player {
     this.onChange = onChange;
     this.handle = null;
     this.timer = null;
+    this.playing = false;
+    this.listeners = new Set();
     this.el = this.render();
+  }
+
+  // subscribe calls fn whenever the current song or play state changes.
+  subscribe(fn) {
+    this.listeners.add(fn);
+    fn(this);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit() {
+    this.listeners.forEach((fn) => fn(this));
+  }
+
+  get canPause() { return !!this.handle?.pause; }
+
+  // togglePause pauses or resumes the current song where the service allows
+  // it; for players we can't control, it does nothing.
+  togglePause() {
+    if (!this.handle?.pause) return;
+    if (this.playing) {
+      this.handle.pause();
+      this.setSpinning(false);
+    } else {
+      this.handle.resume();
+      this.setSpinning(true);
+    }
   }
 
   setQueue(entries) {
@@ -156,6 +195,7 @@ export class Player {
       if (this.current !== entry) return handle.destroy();
       this.handle = handle;
       this.renderHint(handle.detectsEnd);
+      this.renderControls();
     } catch (e) {
       toast(`Couldn't load the ${entry.provider} player: ${e.message}`, 'error');
     }
@@ -175,6 +215,7 @@ export class Player {
     this.handle?.destroy();
     this.handle = null;
     this.index = -1;
+    this.setSpinning(false);
     mount(this.frame);
     this.renderInfo();
     this.onChange?.(null);
@@ -207,8 +248,31 @@ export class Player {
   }
 
   setSpinning(on) {
-    this.playing = on;
-    this.record.classList.toggle('spinning', !!on);
+    this.playing = !!on;
+    this.record.classList.toggle('spinning', this.playing);
+    this.renderControls();
+  }
+
+  setCollapsed(on) {
+    this.el.classList.toggle('collapsed', on);
+    this.toggleBtn.textContent = on ? 'Show player' : 'Hide player';
+    this.toggleBtn.setAttribute('aria-expanded', String(!on));
+  }
+
+  renderControls() {
+    if (!this.pauseBtn) return;
+    const e = this.current;
+    // Spotify reports progress several times a second; only redraw on change.
+    const key = `${e?.id}|${this.playing}|${this.canPause}`;
+    if (key === this.lastControls) return;
+    this.lastControls = key;
+    this.pauseBtn.classList.toggle('hidden', !e || !this.canPause);
+    mount(this.pauseBtn, icon(this.playing ? 'pause' : 'play'));
+    const label = this.playing ? 'Pause' : 'Resume';
+    this.pauseBtn.title = label;
+    this.pauseBtn.setAttribute('aria-label', label);
+    this.stopBtn.classList.toggle('hidden', !e);
+    this.emit();
   }
 
   render() {
@@ -225,9 +289,16 @@ export class Player {
       type: 'checkbox', checked: this.autoNext,
       onchange: (e) => { this.autoNext = e.target.checked; localStorage.setItem('bs:autoNext', this.autoNext ? '1' : '0'); },
     });
-    this.toggleBtn = h('button.btn.sm.ghost.collapse-btn', { type: 'button', onclick: () => this.el.classList.toggle('collapsed') }, 'Hide player');
+    this.toggleBtn = h('button.btn.sm.ghost.collapse-btn', {
+      type: 'button', 'aria-expanded': 'true',
+      onclick: () => this.setCollapsed(!this.el.classList.contains('collapsed')),
+    }, 'Hide player');
+    this.pauseBtn = h('button.icon-btn.hidden', { type: 'button', onclick: () => this.togglePause() });
+    this.stopBtn = h('button.icon-btn.hidden', { type: 'button', title: 'Stop', 'aria-label': 'Stop playing', onclick: () => this.stop() }, icon('stop'));
     this.controls = h('div.dock-controls',
       h('button.icon-btn', { type: 'button', title: 'Previous', 'aria-label': 'Previous song', onclick: () => this.prev() }, icon('prev')),
+      this.pauseBtn,
+      this.stopBtn,
       h('button.icon-btn', { type: 'button', title: 'Next', 'aria-label': 'Next song', onclick: () => this.next() }, icon('next')),
       h('label.check', { style: { margin: 0 } }, autoNext, h('span', 'Auto-play next')),
       h('span.spacer'),
@@ -248,6 +319,7 @@ export class Player {
     mount(this.meta, e ? [e.artist || '', e.artist ? ' on ' : '', providerTag(e.provider)] : `${this.queue.length} songs in this round`);
     if (window.matchMedia('(max-width: 880px)').matches && !this.toggleBtn.isConnected) this.controls.append(this.toggleBtn);
     if (!e) this.hint.classList.add('hidden');
+    this.renderControls();
   }
 
   renderHint(detectsEnd) {

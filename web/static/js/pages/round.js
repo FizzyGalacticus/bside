@@ -157,9 +157,13 @@ function submittingView(v) {
       isMember && left <= 0 ? h('p.callout', 'You\'re all set. The playlist unlocks when submissions close.') : null),
     h('div.panel',
       h('h3', `${v.submitted?.length || 0} of ${plural(playing, 'player')} have submitted`),
-      h('div.chips', (v.submitted || []).map(userChip)),
+      v.submitted?.length ? h('div.chips', v.submitted.map(userChip)) : h('p.muted', 'Nobody yet.'),
+      v.autoReady?.length ? [h('h3', { style: { marginTop: '16px' } }, 'Auto-submitting at the deadline'), h('div.chips', v.autoReady.map(userChip))] : null,
+      v.waiting?.length ? [h('h3', { style: { marginTop: '16px' } }, 'Still picking'), h('div.chips', v.waiting.map(userChip))] : null,
       v.skipped.length ? [h('h3', { style: { marginTop: '16px' } }, 'Sitting this one out'), h('div.chips', v.skipped.map(userChip))] : null,
-      h('p.muted', { style: { marginTop: '12px', marginBottom: 0 } }, 'Songs stay hidden until listening starts.'),
+      h('p.muted', { style: { marginTop: '12px', marginBottom: 0 } },
+        v.canHost ? 'Songs stay hidden until voting starts. Voting starts at the deadline, or when you start it from this page.'
+          : 'Songs stay hidden until voting starts.'),
     ),
   );
 }
@@ -265,7 +269,16 @@ function playlistView(v, player) {
 
   const rows = new Map();
   const list = h('ol.playlist', entries.map((e, i) => {
-    const playBtn = h('button.play-btn', { type: 'button', 'aria-label': `Play ${e.title}`, onclick: () => player.play(player.queue.indexOf(e)) }, icon('play'));
+    const playBtn = h('button.play-btn', {
+      type: 'button',
+      'aria-label': `Play ${e.title}`,
+      onclick: () => (player.current?.id === e.id && player.canPause ? player.togglePause() : player.play(player.queue.indexOf(e))),
+    }, icon('play'));
+    player.subscribe((p) => {
+      const on = p.current?.id === e.id && p.playing;
+      mount(playBtn, icon(on ? 'pause' : 'play'));
+      playBtn.setAttribute('aria-label', `${on ? 'Pause' : 'Play'} ${e.title}`);
+    });
     let right = null;
     if (finished && e.score) {
       right = h('div.score', h('b', String(e.score.points)), h('small.muted', e.score.penalized ? `${e.score.rawPoints} pts, zeroed (didn't vote)` : plural(e.score.voters, 'voter')));
@@ -346,11 +359,19 @@ function playlistView(v, player) {
       voting && v.myRole && !v.canVote && v.voteBlocked ? h('p.callout', { style: { marginBottom: '14px' } }, v.voteBlocked) : null,
       h('div.row.between', { style: { marginBottom: '10px' } },
         h('h2', { style: { margin: 0 } }, finished ? 'The playlist, ranked' : 'The playlist'),
-        h('button.btn.sm', { type: 'button', onclick: () => player.play(0) }, icon('play'), 'Play all')),
+        playAllButton(player)),
       list),
     h('div', player.el, finished ? null : h('p.muted', { style: { fontSize: '.88rem', marginTop: '10px' } },
       'Tip: drag songs to change your listening order. Only you see it.'), voted),
   );
+}
+
+// playAllButton starts the playlist from the top, and turns into a stop
+// button while anything is playing.
+function playAllButton(player) {
+  const btn = h('button.btn.sm', { type: 'button', onclick: () => (player.current ? player.stop() : player.play(0)) });
+  player.subscribe((p) => mount(btn, p.current ? [icon('stop'), 'Stop'] : [icon('play'), 'Play all']));
+  return btn;
 }
 
 function commentsSection(v, e, countEl) {

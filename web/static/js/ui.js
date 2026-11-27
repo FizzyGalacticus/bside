@@ -44,6 +44,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
   play: 'M8 5v14l11-7z',
   pause: 'M7 5h4v14H7zM13 5h4v14h-4z',
+  stop: 'M6 6h12v12H6z',
   next: 'M6 18l8.5-6L6 6v12zM16 6h2v12h-2z',
   prev: 'M6 6h2v12H6zm3.5 6l8.5 6V6z',
   bell: 'M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2zm6-6V11a6 6 0 0 0-5-5.9V4a1 1 0 0 0-2 0v1.1A6 6 0 0 0 6 11v5l-2 2v1h16v-1z',

@@ -25,9 +25,11 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
 - **Pushing deadlines**: hosts can push either deadline back or move it up by
   any number of minutes, hours or days. Later rounds shift to match. Hosts can
   also close a phase early.
-- **Moving on early**: a league can move on automatically once everyone has
-  submitted or voted. If that's turned off, hosts get a notification and a
-  "Start voting now" / "Show results now" button instead. When the next round
+- **Moving on early**: voting never starts on its own before the deadline.
+  Once everyone has submitted, hosts get a notification and a "Start voting
+  now" button to confirm it. Results can show automatically once every voter
+  is done (a league setting); if that's off, hosts get a "Show results now"
+  button instead. When the next round
   is waiting on a scheduled break, hosts can start it right away.
 - **Skipping a round**: players who are busy can sit a round out (even before
   it opens). They don't submit or vote that round, get no reminders, and nobody
@@ -67,7 +69,9 @@ It stores data in SQLite (the default), PostgreSQL or MySQL/MariaDB.
   **auto-submit** turned on (per player, in Settings or on the round page), your
   top drafts are submitted when submissions close, but only if they cover every
   song the round needs; otherwise nothing is submitted and you're notified.
-  Players whose drafts are lined up count as "done" for moving on early.
+  Players whose drafts are lined up count as "done" for moving on early, and
+  the round page shows who has submitted, who is auto-submitting and who is
+  still picking.
 - **Ballot drafts**: points save as a private draft with every change. If a
   voter never submits their ballot, their draft is submitted as-is when
   voting closes, even if it doesn't use every point. A submitted ballot always

@@ -413,14 +413,18 @@ type Placement struct {
 
 // RoundView is everything the round page needs, filtered for the viewer.
 type RoundView struct {
-	Round          Round         `json:"round"`
-	League         League        `json:"league"`
-	Rounds         []Round       `json:"rounds"`
-	MyRole         string        `json:"myRole"`
-	CanHost        bool          `json:"canHost"`
-	MySubmissions  []Submission  `json:"mySubmissions"`
-	Entries        []Entry       `json:"entries"`
-	Submitted      []UserRef     `json:"submitted"`
+	Round         Round        `json:"round"`
+	League        League       `json:"league"`
+	Rounds        []Round      `json:"rounds"`
+	MyRole        string       `json:"myRole"`
+	CanHost       bool         `json:"canHost"`
+	MySubmissions []Submission `json:"mySubmissions"`
+	Entries       []Entry      `json:"entries"`
+	Submitted     []UserRef    `json:"submitted"`
+	// While submissions are open: players who still owe songs, and those
+	// whose auto-submit drafts will go in at the deadline.
+	Waiting        []UserRef     `json:"waiting"`
+	AutoReady      []UserRef     `json:"autoReady"`
 	Voted          []UserRef     `json:"voted"`
 	Members        int           `json:"members"`
 	MyBallot       []BallotEntry `json:"myBallot"`
@@ -510,7 +514,7 @@ func (s *Service) GetRound(ctx context.Context, actor Actor, roundID int64) (*Ro
 	}
 	sortByName(v.Submitted)
 	if r.Status == RoundSubmitting {
-		return v, nil
+		return v, s.submissionProgress(ctx, a.league, r, v, refs, counts)
 	}
 
 	votes, err := loadVotes(ctx, s.db, roundID)
@@ -638,6 +642,39 @@ func sortByName(users []UserRef) {
 }
 
 // userRefs loads every user referenced by a round's members and submitters.
+// submissionProgress fills in who has submitted every song, who is still
+// waiting to, and who has auto-submit drafts lined up. Songs themselves stay
+// hidden until voting opens.
+func (s *Service) submissionProgress(ctx context.Context, l *League, r *Round, v *RoundView, refs map[int64]UserRef, counts map[int64]int) error {
+	members, err := memberIDs(ctx, s.db, l.ID)
+	if err != nil {
+		return err
+	}
+	p, err := loadProgress(ctx, s.db, l, r, members)
+	if err != nil {
+		return err
+	}
+	auto := map[int64]bool{}
+	for _, uid := range p.autoReady {
+		auto[uid] = true
+	}
+	v.Submitted, v.Waiting, v.AutoReady = []UserRef{}, []UserRef{}, []UserRef{}
+	for _, uid := range p.active {
+		switch {
+		case counts[uid] >= l.SubmissionsPerUser:
+			v.Submitted = append(v.Submitted, refs[uid])
+		case auto[uid]:
+			v.AutoReady = append(v.AutoReady, refs[uid])
+		default:
+			v.Waiting = append(v.Waiting, refs[uid])
+		}
+	}
+	sortByName(v.Submitted)
+	sortByName(v.Waiting)
+	sortByName(v.AutoReady)
+	return nil
+}
+
 func (s *Service) userRefs(ctx context.Context, leagueID int64, subs []Submission) (map[int64]UserRef, error) {
 	out := map[int64]UserRef{}
 	members, err := s.members(ctx, leagueID)

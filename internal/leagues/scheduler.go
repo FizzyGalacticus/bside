@@ -132,7 +132,9 @@ func (s *Service) step(ctx context.Context, tx store.Querier, leagueID int64) (c
 		if err != nil {
 			return false, false, nil, err
 		}
-		if *r.SubmissionsDueAt > now && !(l.EarlyAdvance && p.allSubmitted) {
+		// Voting never starts early on its own: when everyone is in, hosts
+		// get a notification and a button to start it.
+		if *r.SubmissionsDueAt > now {
 			if p.allSubmitted && !r.ReadySub {
 				ev, err := s.readyNotice(ctx, tx, r, "ready_sub_notified", notify.Message{
 					Title: label + ": everyone has submitted",

@@ -247,9 +247,21 @@ func TestLeagueLifecycle(t *testing.T) {
 	if _, err := svc.Submit(ctx, actors[0], r1.ID, SubmitInput{URL: "extra"}); err == nil {
 		t.Fatal("expected submission limit / phase error")
 	}
+	// Voting doesn't start on its own: the host gets a button to confirm it.
 	view := must(svc.GetRound(ctx, actors[1], r1.ID))
+	if view.Round.Status != RoundSubmitting {
+		t.Fatalf("voting must wait for the host or the deadline, got %s", view.Round.Status)
+	}
+	if len(view.Entries) != 0 || len(view.Waiting) != 0 || len(view.Submitted) != len(actors) {
+		t.Fatalf("songs stay hidden until voting; everyone should show as submitted: %+v", view)
+	}
+	if p := must(svc.GetRound(ctx, host, r1.ID)).Prompt; p == nil || p.Kind != "startVoting" {
+		t.Fatalf("host should be prompted to start voting, got %+v", p)
+	}
+	must(svc.Advance(ctx, host, r1.ID))
+	view = must(svc.GetRound(ctx, actors[1], r1.ID))
 	if view.Round.Status != RoundVoting {
-		t.Fatalf("round should be voting after everyone submitted, got %s", view.Round.Status)
+		t.Fatalf("round should be voting after the host starts it, got %s", view.Round.Status)
 	}
 	for _, e := range view.Entries {
 		if !e.Mine && e.Submitter != nil {
@@ -604,10 +616,15 @@ func TestDraftsAndAutoSubmit(t *testing.T) {
 	}
 
 	// Bob submits both songs. Alice and Cara have enough drafts, so everyone
-	// counts as in and the round moves to voting, auto-submitting drafts.
+	// counts as in; when the host starts voting, drafts are auto-submitted.
 	must(svc.Submit(ctx, bob, r.ID, SubmitInput{URL: "b1"}))
 	must(svc.Submit(ctx, bob, r.ID, SubmitInput{URL: "b2"}))
-	v := must(svc.GetRound(ctx, alice, r.ID))
+	v := must(svc.GetRound(ctx, bob, r.ID))
+	if len(v.AutoReady) != 2 || len(v.Submitted) != 1 || len(v.Waiting) != 0 {
+		t.Fatalf("alice and cara should show as auto-submitting: %+v %+v %+v", v.Submitted, v.AutoReady, v.Waiting)
+	}
+	must(svc.Advance(ctx, alice, r.ID))
+	v = must(svc.GetRound(ctx, alice, r.ID))
 	if v.Round.Status != RoundVoting {
 		t.Fatalf("round should move to voting, got %s", v.Round.Status)
 	}
@@ -659,6 +676,7 @@ func TestBallotDrafts(t *testing.T) {
 	for i, a := range actors {
 		must(svc.Submit(ctx, a, r.ID, SubmitInput{URL: fmt.Sprintf("s%d", i)}))
 	}
+	must(svc.Advance(ctx, sure, r.ID))
 	others := func(a Actor) []string {
 		var out []string
 		for _, e := range must(svc.GetRound(ctx, a, r.ID)).Entries {
@@ -774,6 +792,7 @@ func TestCopyRoundsAndVisitorRules(t *testing.T) {
 	r := src[0]
 	must(svc.Submit(ctx, host, r.ID, SubmitInput{URL: "h"}))
 	must(svc.Submit(ctx, player, r.ID, SubmitInput{URL: "p"}))
+	must(svc.Advance(ctx, host, r.ID))
 	for _, a := range []Actor{host, player} {
 		for _, e := range must(svc.GetRound(ctx, a, r.ID)).Entries {
 			if !e.Mine {
